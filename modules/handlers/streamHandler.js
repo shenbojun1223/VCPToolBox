@@ -9,7 +9,7 @@ const contextBudget = require('../contextBudget.js');
 const finalContextStore = require('../finalContextStore.js');
 const roleDivider = require('../roleDivider.js');
 const { formatToolResultBatch, projectToolBatchForUpstream, buildToolPayloadMessage } = require('../toolResultBatch.js');
-const { NATIVE_CALL_ID, collectStreamToolCalls, normalizeNativeVcpCalls, buildBoundedNativeReceipts } = require('../nativeToolLoop');
+const { NATIVE_CALL_ID, collectStreamToolCalls, admitNativeCalls, rejectionNotice, buildBoundedNativeReceipts } = require('../nativeToolLoop');
 
 const {
   extractReasoningText,
@@ -263,6 +263,7 @@ class StreamHandler {
         let nativeToolCallCommitted = false;
         let ownedNativeTurn = null;
         let invalidOwnedNativeTurn = false;
+        let textFallbackAccepted = false;
         const nativeToolFrames = [];
         const MAX_NATIVE_TOOL_BYTES = 4 * 1024 * 1024;
         let nativeToolBytes = 0;
@@ -276,7 +277,7 @@ class StreamHandler {
           sawNativeToolCall: nativeToolCallCommitted, ownedNativeTurn, invalidOwnedNativeTurn,
           completed: !outputGuard.halt && !streamAborted && !invalidPayload && aiResponse.ok &&
             ((collectedContentThisTurn.trim().length > 0 && (finishReason === 'stop' || (!finishReason && sawDone))) ||
-             (nativeToolCallCommitted || ownedNativeTurn !== null)) === true
+             (nativeToolCallCommitted || ownedNativeTurn !== null || textFallbackAccepted)) === true
         });
         const observePayload = (parsedData) => {
           // 首个上游调用的 usage 就是「最终上下文」快照那份请求体的真实计数。
@@ -311,6 +312,7 @@ class StreamHandler {
           const delta = choice?.delta;
           const msg = choice?.message;
           if (
+            (this.context.ownsNativeVcpTools && [delta, msg].some(p => p?.tool_calls != null && !Array.isArray(p.tool_calls))) ||
             (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) ||
             delta?.function_call ||
             (Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0) ||
@@ -480,11 +482,17 @@ class StreamHandler {
               abortController?.signal.aborted || !aiResponse.ok || res.writableEnded || res.destroyed ||
               !(['tool_calls', 'function_call', 'stop'].includes(finishReason) || (!finishReason && sawDone))) return;
           if (this.context.ownsNativeVcpTools) {
-            const calls = collectStreamToolCalls(nativeToolFrames);
-            const normalized = normalizeNativeVcpCalls(calls);
-            if (!normalized) {
-              invalidOwnedNativeTurn = true;
-              invalidPayload = true;
+            const batch = admitNativeCalls(collectStreamToolCalls(nativeToolFrames), name => !!pluginManager?.getPlugin?.(name));
+            const { calls, normalized } = batch;
+            const notice = rejectionNotice(batch, originalBody);
+            if (notice) res.write(`data: ${JSON.stringify({ object:'chat.completion.chunk', model:originalBody.model, choices:[{ index:0, delta:{content:notice}, finish_reason:null }] })}\n\n`);
+            if (!calls.length) {
+              invalidOwnedNativeTurn = !ToolCallParser.endsWithCompleteToolRequest?.(outputGuard.executionText());
+              invalidPayload = invalidOwnedNativeTurn;
+              if (!invalidOwnedNativeTurn) {
+                textFallbackAccepted = true;
+                nativeKind = null;
+              }
               return;
             }
             ownedNativeTurn = { calls, normalized };

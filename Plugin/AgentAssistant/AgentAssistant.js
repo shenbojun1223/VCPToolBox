@@ -4,6 +4,7 @@ const path = require('path');
 const dotenv = require('dotenv');
 const axios = require('axios');
 const { v4: uuidv4 } = require('uuid');
+const { delegationHeaders, delegationLimit, fitDelegationWindow, delegationBudgetReport } = require('../../modules/agentDelegationBudget.js');
 const {
     normalizeReasoningTag,
     normalizeReasoningModelFilters,
@@ -1071,10 +1072,11 @@ async function executeDelegation(delegationId, agentConfig, taskPromptContent, t
             : `${agentConfig.systemPrompt}\n\n${delegationPrompt}`;
 
         // 我们使用独立的历史记录
-        let messagesForVCP = [
+        const messagesForVCP = [
             { role: 'system', content: injectedSystemPrompt },
             { role: 'user', content: userTaskPromptContent }
         ];
+        const contextTokenLimit = delegationLimit();
 
         let state = activeDelegations.get(delegationId);
 
@@ -1094,9 +1096,16 @@ async function executeDelegation(delegationId, agentConfig, taskPromptContent, t
 
             if (DEBUG_MODE) console.error(`[AgentAssistant Delegation] Round ${state.currentRound + 1}/${DELEGATION_MAX_ROUNDS} for ${delegationId}`);
 
+            const budget = fitDelegationWindow(messagesForVCP, contextTokenLimit);
+            if (budget.over) {
+                finalReport = delegationBudgetReport({ ...budget, stage: 'delegation_window' }, '原始任务和最近一轮无法完整保留，未发送请求。');
+                break;
+            }
+
             const payloadForVCP = {
                 model: agentConfig.id,
                 messages: messagesForVCP,
+                contextTokenLimit,
                 max_tokens: agentConfig.maxOutputTokens,
                 temperature: agentConfig.temperature,
                 stream: true
@@ -1104,7 +1113,14 @@ async function executeDelegation(delegationId, agentConfig, taskPromptContent, t
             const responseFromVCP = await readDelegationRound({
                 idleMs: state.idleTimeoutMs, deadline: state.deadline,
                 post: signal => axios.post(`${VCP_API_TARGET_URL}/chat/completions`, payloadForVCP, {
-                    headers: { 'Authorization': `Bearer ${VCP_SERVER_ACCESS_KEY}`, 'Content-Type': 'application/json', Accept: 'text/event-stream', 'X-VCP-Delegation-Activity': '1' },
+                    headers: {
+                        'Authorization': `Bearer ${VCP_SERVER_ACCESS_KEY}`,
+                        'Content-Type': 'application/json',
+                        Accept: 'text/event-stream',
+                        'X-VCP-Delegation-Activity': '1',
+                        ...delegationHeaders()
+                    },
+                    proxy: false,
                     responseType: 'stream', timeout: 0, signal, maxRedirects: 0
                 }),
                 registerCancel: abort => {
@@ -1117,6 +1133,12 @@ async function executeDelegation(delegationId, agentConfig, taskPromptContent, t
                     state.lastActivityAt = state.updatedAt = at;
                 }
             });
+            const budgetReport = delegationBudgetReport(responseFromVCP.data?.vcp_context_budget);
+            if (budgetReport) {
+                completionStatus = 'Failed';
+                finalReport = budgetReport;
+                break;
+            }
 
             // The inner handler inspected only fresh model output. Never re-scan
             // its assembled content: it may contain trusted tool results/examples.
@@ -1249,9 +1271,15 @@ async function executeDelegation(delegationId, agentConfig, taskPromptContent, t
             finalReport = `委托任务已取消。原因: ${activeDelegations.get(delegationId)?.cancelReason || err.message}。已派发的工具不保证停止。`;
         } else {
             completionStatus = 'Failed';
-            const evidence = activeDelegations.get(delegationId);
-            const last = evidence?.lastActivityAt ? `${evidence.lastActivityType} @ ${new Date(evidence.lastActivityAt).toISOString()}` : '未观察到有效活动';
-            finalReport = `任务执行过程中发生异常: ${err.message}。最后有效活动: ${last}。已停止等待，未自动重试；已发出的工具操作不保证停止或回滚。`;
+            const response = err?.response?.data;
+            const budgetReport = delegationBudgetReport(response?.vcp_context_budget, response?.error?.message);
+            if (budgetReport) {
+                finalReport = budgetReport;
+            } else {
+                const evidence = activeDelegations.get(delegationId);
+                const last = evidence?.lastActivityAt ? `${evidence.lastActivityType} @ ${new Date(evidence.lastActivityAt).toISOString()}` : '未观察到有效活动';
+                finalReport = `任务执行过程中发生异常: ${err.message}。最后有效活动: ${last}。已停止等待，未自动重试；已发出的工具操作不保证停止或回滚。`;
+            }
         }
     } finally {
         activeSessionLocks.delete(lockKey);

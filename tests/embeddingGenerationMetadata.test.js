@@ -5,9 +5,9 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 const {getWeightedAverageVector} = require('../Plugin/RAGDiaryPlugin/VectorMathUtils');
-const source = fs.readFileSync(require.resolve('../Plugin/RAGDiaryPlugin/RAGDiaryPlugin'), 'utf8');
-const start = source.indexOf('    async getSingleEmbedding(');
-const end = source.indexOf('\n    _generateCacheKey(', start);
+const source = fs.readFileSync(require.resolve('../Plugin/RAGDiaryPlugin/EmbeddingService'), 'utf8');
+const start = source.indexOf('async function getSingleEmbedding(');
+const end = source.indexOf('\nasync function getBatchEmbeddings(', start);
 assert(start >= 0 && end > start);
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -16,7 +16,7 @@ const quiet = {log(){},warn(){},error(){}};
 async function run(text, vectors, records, observer) {
   let calls = 0, receivedChunks, metadata;
   const method = vm.runInNewContext(
-    '({' + source.slice(start,end) + '}).getSingleEmbedding',
+    '(' + source.slice(start,end) + ')',
     {
       crypto,Float32Array,Float64Array,console:quiet,
       process:{env:{API_Key:'fixture-key',API_URL:'http://fixture.invalid'}},
@@ -39,7 +39,7 @@ async function run(text, vectors, records, observer) {
       return observer?.(m);
     }
   };
-  const result = await method.call(plugin,text,options);
+  const result = await method(plugin,text,options);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls,1,'metadata must not add generation calls');
   return {result,metadata,receivedChunks};

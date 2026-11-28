@@ -89,7 +89,7 @@ async function runBatches(texts, responder) {
     _getEmbeddingModelCandidates:()=>['fixture-model'],
     _writeEmbeddingAuditLog:async()=>{},
     encoding:{encode:text=>({length:text==='oversize'?101:1})},
-    safeMaxTokens:100,MAX_BATCH_ITEMS:3,DEFAULT_CONCURRENCY:2,
+    safeMaxTokens:100,inputMaxTokens:100,batchTargetTokens:100,MAX_BATCH_ITEMS:3,DEFAULT_CONCURRENCY:2,
     console:{log(){},warn(){},error(){}},AbortSignal,setTimeout,clearTimeout
   };
   const batch=vm.runInNewContext(

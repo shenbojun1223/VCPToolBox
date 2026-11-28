@@ -106,6 +106,7 @@ function harness() {
             if (name === '../../Plugin.js') return { getServiceModule: () => null };
             if (name === './forgeLifecycle.js' || name === './delegationStream.js') return localRequire(name);
             if (name === '../../modules/reasoningContentAdapter.js' ||
+                name === '../../modules/agentDelegationBudget.js' ||
                 name === './flowlockProtocol.js' ||
                 name === '../../modules/vcpLoop/modelOutputGuard') return localRequire(name);
             throw new Error(`Unexpected fixture dependency: ${name}`);

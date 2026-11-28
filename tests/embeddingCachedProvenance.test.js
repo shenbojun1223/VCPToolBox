@@ -5,13 +5,14 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 const CacheManager = require('../Plugin/RAGDiaryPlugin/CacheManager');
-const source = fs.readFileSync(require.resolve('../Plugin/RAGDiaryPlugin/RAGDiaryPlugin'),'utf8');
-const start = source.indexOf('    async getSingleEmbeddingCached(');
-const end = source.indexOf('\n    _rememberEmbeddingText(',start);
+const { projectContextEmbeddingInput } = require('../modules/contextEmbeddingInput');
+const source = fs.readFileSync(require.resolve('../Plugin/RAGDiaryPlugin/EmbeddingService'),'utf8');
+const start = source.indexOf('async function getSingleEmbeddingCached(');
+const end = source.indexOf('\nfunction _rememberEmbeddingText(',start);
 assert(start >= 0 && end > start);
 const method = vm.runInNewContext(
-  '({' + source.slice(start,end) + '}).getSingleEmbeddingCached',
-  {crypto,structuredClone,console:{log(){},warn(){},error(){}}}
+  '(' + source.slice(start,end) + ')',
+  {crypto,structuredClone,projectContextEmbeddingInput,console:{log(){},warn(){},error(){}}}
 );
 const hash = text => crypto.createHash('sha256').update(text).digest('hex');
 function fixture() {
@@ -35,7 +36,7 @@ function fixture() {
       return vector;
     }
   };
-  f.run = (text='goal',options={}) => method.call(f.plugin,text,options);
+  f.run = (text='goal',options={}) => method(f.plugin,text,options);
   return f;
 }
 test('generated result and subsequent cache hit retain bound descriptive source',async()=>{

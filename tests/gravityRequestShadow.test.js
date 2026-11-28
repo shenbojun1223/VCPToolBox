@@ -190,10 +190,10 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const {createRequire} = require('node:module');
 const {safeGravityProjection} = require('../modules/vcpLoop/safeGravityProjection');
-const pluginPath = require.resolve('../Plugin/RAGDiaryPlugin/RAGDiaryPlugin');
+const pluginPath = require.resolve('../Plugin/RAGDiaryPlugin/ContextBridge');
 const pluginSource = fs.readFileSync(pluginPath,'utf8');
-const bridgeMethodStart = pluginSource.indexOf('            getEmbeddingRecordFromCache(text) {');
-const bridgeMethodEnd = pluginSource.indexOf('\n            },',bridgeMethodStart);
+const bridgeMethodStart = pluginSource.indexOf('        getEmbeddingRecordFromCache(text) {');
+const bridgeMethodEnd = pluginSource.indexOf('\n        },',bridgeMethodStart);
 assert(bridgeMethodStart >= 0 && bridgeMethodEnd > bridgeMethodStart);
 function realBridge(cache) {
   return vm.runInNewContext('({' +

@@ -43,10 +43,17 @@ test('request spanning text parts preserves bytes and image while following rece
   assert.equal(result[0].content.filter(x => x.type === 'text').map(x => x.text).join(''), req);
   assert.equal(parts[2].text, req.slice(42) + us + 'ACTUAL_RESULT' + ue + 'AFTER');
 });
-test('incomplete ESCAPE request protects remainder', () => {
-  const content = start + '\ncontent:' + es + us + 'literal';
-  assert.equal(Parser.parse(content).length, 0);
-  assert.deepEqual(divider.process([{ role: 'assistant', content }]), [{ role: 'assistant', content }]);
+test('incomplete ESCAPE request brakes at top-level role tag (a97b72d8 VULN-R6-07/R17-03) while keeping plain remainder opaque', () => {
+  const plain = start + '\ncontent:' + es + 'plain literal without close';
+  assert.equal(Parser.parse(plain).length, 0);
+  assert.deepEqual(divider.process([{ role: 'assistant', content: plain }]), [{ role: 'assistant', content: plain }]);
+
+  const withRole = start + '\ncontent:' + es + us + 'literal';
+  assert.equal(Parser.parse(withRole).length, 0);
+  assert.deepEqual(divider.process([{ role: 'assistant', content: withRole }]), [
+    { role: 'assistant', content: start + '\ncontent:' + es },
+    { role: 'user', content: 'literal' }
+  ]);
 });
 test('fuzzy tool block boundaries follow shared matcher', () => {
   const old = { enabled: matcher.enabled, debugMode: matcher.debugMode };
@@ -86,10 +93,16 @@ test('batch boundary: earlier batch shields unfinished ESCAPE and internal roles
     { role: 'assistant', content: 'AFTER' }
   ]);
 });
-test('batch boundary: earlier legacy receipt shields an unclosed batch literal', () => {
+test('batch boundary: legacy receipt brakes before mutual batch wall (a97b72d8 VULN-R19-04/R20-04) while outer atomic batch shields both', () => {
   const receipt = '[[' + 'VCP调用结果信息汇总:\n' + escapeBoundaryStart + '\n' + us + 'LITERAL' + ue + '\nVCP调用结果结束]]';
-  assert.deepEqual(divider.process([{ role: 'assistant', content: receipt + us + 'ACTUAL' + ue + 'AFTER' }]), [
-    { role: 'assistant', content: receipt },
+  const legacyRanges = divider._findEnvelopeRanges(receipt);
+  assert.equal(legacyRanges.length, 2);
+  assert.ok(legacyRanges[0].end <= receipt.indexOf(escapeBoundaryStart));
+  assert.equal(legacyRanges[1].start, receipt.indexOf(escapeBoundaryStart));
+
+  const wrappedBatch = escapeBoundaryBatch([receipt], false);
+  assert.deepEqual(divider.process([{ role: 'assistant', content: wrappedBatch + us + 'ACTUAL' + ue + 'AFTER' }]), [
+    { role: 'assistant', content: wrappedBatch },
     { role: 'user', content: 'ACTUAL' },
     { role: 'assistant', content: 'AFTER' }
   ]);

@@ -33,7 +33,7 @@ async function run(texts, respond, observer, models=['primary']) {
     _getEmbeddingModelCandidates:()=>models,
     _writeEmbeddingAuditLog:async()=>{},
     encoding:{encode:text=>({length:text==='oversize'?101:1})},
-    safeMaxTokens:100,MAX_BATCH_ITEMS:2,DEFAULT_CONCURRENCY:2,
+    safeMaxTokens:100,inputMaxTokens:100,batchTargetTokens:100,MAX_BATCH_ITEMS:2,DEFAULT_CONCURRENCY:2,
     console:{log(){},warn(){},error(){}},
     // Fixture retries do not wait or contact any external endpoint.
     AbortSignal, clearTimeout,

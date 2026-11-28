@@ -10,7 +10,7 @@ const contextBudget = require('../contextBudget.js');
 const finalContextStore = require('../finalContextStore.js');
 const roleDivider = require('../roleDivider.js');
 const { formatToolResultBatch, projectToolBatchForUpstream, buildToolPayloadMessage } = require('../toolResultBatch.js');
-const { NATIVE_CALL_ID, normalizeNativeVcpCalls, buildBoundedNativeReceipts } = require('../nativeToolLoop');
+const { NATIVE_CALL_ID, entriesOf, admitNativeCalls, rejectionNotice, buildBoundedNativeReceipts } = require('../nativeToolLoop');
 
 const {
   buildClientVisibleContent,
@@ -80,7 +80,7 @@ function parseNonStreamResponse(rawResponseText) {
 
 function hasNativeToolCallPayload(message) {
   return (
-    (Array.isArray(message?.tool_calls) && message.tool_calls.length > 0) ||
+    (message?.tool_calls != null && (Array.isArray(message.tool_calls) ? message.tool_calls.length > 0 : typeof message.tool_calls === 'object')) ||
     Boolean(message?.function_call && typeof message.function_call === 'object')
   );
 }
@@ -215,6 +215,7 @@ class NonStreamHandler {
       _refreshRagBlocksIfNeeded,
       fetchWithRetry,
       budgetGuard,
+      agentDelegation,
       timelineTrace,
       vcpToolUseForbidden,
       vcpToolForbiddenReceipt,
@@ -325,6 +326,7 @@ class NonStreamHandler {
      * 工具循环每次再发上游之前的预算检查。超预算时先压缩本轮之前的工具结果，
      * 仍然超则返回说明文字（调用方把它交给客户端并退出循环）；可以发送时返回 null。
      */
+    let delegationBudgetStop = null;
     const checkLoopBudget = (messages) => {
       if (!budgetGuard?.active) return null;
       const build = () => projectToolBatchForUpstream({ ...originalBody, messages, stream: false });
@@ -345,7 +347,9 @@ class NonStreamHandler {
       }
       if (check.over && budgetGuard.enforcing) {
         console.warn(`[ContextBudget] 工具循环已停止: estimated=${check.estimated} limit=${check.limit}`);
-        return `\n\n> [!WARNING]\n> ${contextBudget.exceededMessage(check, 'tool_loop', budgetGuard.breakdown(body))}\n`;
+        const breakdown = budgetGuard.breakdown(body);
+        if (agentDelegation) delegationBudgetStop = { stage: 'tool_loop', estimated: check.estimated, limit: check.limit, breakdown };
+        return `\n\n> [!WARNING]\n> ${contextBudget.exceededMessage(check, 'tool_loop', breakdown)}\n`;
       }
       budgetGuard.noteRequest(body);
       return null;
@@ -445,10 +449,13 @@ class NonStreamHandler {
           completed = true;
           break;
         }
-        nativeCalls = nativeMessage.tool_calls;
-        ownedCalls = !vcpToolUseForbidden && !nativeMessage.function_call && normalizeNativeVcpCalls(nativeCalls);
-        if (!ownedCalls) {
-          conversationHistoryForClient.push('\n[VCP 原生工具调用格式无效，本批未执行。]\n');
+        const batch = admitNativeCalls(entriesOf(nativeMessage), name => !!pluginManager?.getPlugin?.(name));
+        const notice = rejectionNotice(batch, originalBody);
+        if (notice) conversationHistoryForClient.push(notice);
+        if (!vcpToolUseForbidden && batch.calls.length) {
+          nativeCalls = batch.calls;
+          ownedCalls = batch.normalized;
+        } else if (vcpToolUseForbidden || !ToolCallParser.endsWithCompleteToolRequest?.(currentExecutionText)) {
           completed = false;
           break;
         }
@@ -912,6 +919,11 @@ class NonStreamHandler {
         max: maxRecursion,
         pendingToolCalls: pendingToolCallsAtLimit.length,
       };
+    }
+
+    if (delegationBudgetStop) {
+      finalJsonResponse.vcp_incomplete = true;
+      finalJsonResponse.vcp_context_budget = delegationBudgetStop;
     }
 
     if (writeChatLog) writeChatLog(originalBody, chatLogs);

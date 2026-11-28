@@ -22,10 +22,7 @@ function harness() {
         ipBlacklist, apiErrorCounts: new Map(), MAX_API_ERRORS: 5,
         saveBlacklist() { saves++; },
         DEBUG_MODE: false, serverKey: 'test-key',
-        ToolCallParser: {
-            extractNextToolBlock() { return { blockContent: 'fixture' }; },
-            parseBlock() { return { name: 'DailyNoteSearcher', args: { query: 'fixture' } }; }
-        },
+        normalizeHumanToolRequest: require('../modules/humanToolRequest.js').normalizeHumanToolRequest,
         pluginManager: { async processToolCall() {
             calls++;
             if (fail) throw new Error(calls % 2 ? 'service startup failed' : '{"plugin_execution_error":"timeout"}');
@@ -43,7 +40,13 @@ function harness() {
         ipBlacklist, calls: () => calls, saves: () => saves,
         recover() { fail = false; },
         async request(ip = '::ffff:192.0.2.10', token = 'test-key') {
-            const req = { ip, path: '/v1/human/tool', body: 'fixture', headers: { authorization: `Bearer ${token}` } };
+            const req = {
+                ip,
+                path: '/v1/human/tool',
+                body: '<<<[TOOL_REQUEST]>>>\ntool_name:「始」DailyNoteSearcher「末」,\nquery:「始」fixture「末」\n<<<[END_TOOL_REQUEST]>>>',
+                headers: { authorization: `Bearer ${token}` },
+                is: () => false
+            };
             const res = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } };
             let allowed = false;
             blacklist(req, res, () => { authenticate(req, res, () => { allowed = true; }); });

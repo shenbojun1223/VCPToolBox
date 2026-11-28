@@ -14,7 +14,7 @@ async function readDelegationRound({ post, idleMs, deadline, onActivity = () => 
     now = Date.now, schedule = setTimeout, unschedule = clearTimeout }) {
     const controller = new AbortController();
     let idleTimer, totalTimer, stream, detach, reason, rejectWatch;
-    let last = now(), carry = '', text = '', finish = null, model, status = null;
+    let last = now(), carry = '', text = '', finish = null, model, status = null, contextBudget = null;
     let started = false, lastSeq = 0, lastBatch = null;
     const watch = new Promise((_, reject) => { rejectWatch = reject; });
     function abort(error) {
@@ -53,6 +53,9 @@ async function readDelegationRound({ post, idleMs, deadline, onActivity = () => 
         if (event.error) {
             const http = Number(event.error.status);
             throw fault('DELEGATION_STREAM_ERROR', Number.isInteger(http) && http >= 400 && http <= 599 ? `HTTP ${http}` : '');
+        }
+        if (event.vcp_context_budget && typeof event.vcp_context_budget === 'object') {
+            contextBudget = event.vcp_context_budget;
         }
         if (event.vcp_status?.code) {
             const code = String(event.vcp_status.code);
@@ -128,8 +131,15 @@ async function readDelegationRound({ post, idleMs, deadline, onActivity = () => 
     }
     function result() {
         check();
-        if (!status && !text.trim()) throw fault('DELEGATION_EMPTY_RESPONSE');
-        return { data: { model, vcp_status: status, choices: [{ message: { content: status ? '' : text } }] } };
+        if (!status && !contextBudget && !text.trim()) throw fault('DELEGATION_EMPTY_RESPONSE');
+        return {
+            data: {
+                model,
+                vcp_status: status,
+                ...(contextBudget ? { vcp_context_budget: contextBudget } : {}),
+                choices: [{ message: { content: status ? '' : text } }]
+            }
+        };
     }
     try {
         check();
