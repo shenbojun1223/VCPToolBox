@@ -7,9 +7,60 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const { randomUUID } = require('node:crypto');
+const { Readable } = require('node:stream');
+
+// 异步委托改走 SSE 后，夹具按请求口径分流：stream 请求把既有的 JSON 口径
+// (choices[0].message / vcp_status) 回放成 VCP SSE 流，同步会话仍返回 JSON 响应体。
+// 因此各用例的 resolve({ data: { choices: [...] } }) 写法无需改动。
+function toVcpSse(value) {
+    const data = value?.data || {};
+    const content = typeof data.choices?.[0]?.message?.content === 'string'
+        ? data.choices[0].message.content : '';
+    const id = 'chatcmpl-fixture-1';
+    const lines = [];
+    if (content) {
+        lines.push({ id, model: 'offline-only', choices: [{ index: 0, delta: { content } }] });
+    }
+    if (data.vcp_status?.code) lines.push({ vcp_status: data.vcp_status });
+    else lines.push({ id, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+    const frames = lines.map(event => Buffer.from(`data: ${JSON.stringify(event)}\n\n`, 'utf8'));
+    frames.push(Buffer.from('data: [DONE]\n\n', 'utf8'));
+    return { ...value, data: Readable.from(frames) };
+}
 
 const entry = path.resolve(__dirname, '../Plugin/AgentAssistant/AgentAssistant.js');
 const localRequire = createRequire(entry);
+
+// 夹具自检：生产侧接入 stream 之前，toVcpSse 分支不会被任何用例触发。
+// 这里直接让真实的 delegationStream 消费它的回放，保证 SSE 口径与 JSON 口径等价，
+// 否则这段夹具会一直是未验证代码，等到集成那天才暴露。
+test('fixture SSE 回放与 JSON 口径等价，可被 delegationStream 正确消费', async () => {
+    const { readDelegationRound } = localRequire('./delegationStream.js');
+    const consume = json => readDelegationRound({
+        post: () => Promise.resolve(toVcpSse({ data: json })),
+        idleMs: 60_000,
+        deadline: Date.now() + 60_000
+    });
+
+    const text = 'fixture body\n[[Flowlock::Complete]]';
+    const ok = await consume({ choices: [{ message: { content: text } }] });
+    assert.equal(ok.data.choices[0].message.content, text, 'SSE 回放必须无损还原 JSON 正文');
+    assert.equal(ok.data.vcp_status, null);
+
+    const halted = await consume({
+        choices: [{ message: { content: 'ignored body' } }],
+        vcp_status: { code: HALT_STATUS, reason: 'UNTRUSTED_REASON' }
+    });
+    assert.equal(halted.data.vcp_status.code, HALT_STATUS, 'vcp_status 必须透传为终态');
+    assert.ok(!JSON.stringify(halted.data).includes('UNTRUSTED_REASON'));
+
+    // 空 choices 的 halt 口径（服务端护栏可能不带 message）同样要能回放
+    await assert.rejects(
+        consume({ choices: [] }),
+        e => e.code === 'DELEGATION_STREAM_INCOMPLETE' || e.code === 'DELEGATION_EMPTY_RESPONSE',
+        '没有正文也没有状态码的响应不得被当成一轮有效产出'
+    );
+});
 
 function harness({ forge = null } = {}) {
     const config = {
@@ -41,10 +92,16 @@ function harness({ forge = null } = {}) {
     };
     const axios = {
         isAxiosError: () => false,
-        post: (url, payload) => {
+        post: (url, payload, config) => {
+            const streaming = Boolean(payload?.stream) || config?.responseType === 'stream';
             if (url.endsWith('/chat/completions')) {
                 return new Promise((resolve, reject) => {
-                    chats.push({ payload, resolve, reject });
+                    chats.push({
+                        payload,
+                        streaming,
+                        resolve: value => resolve(streaming ? toVcpSse(value) : value),
+                        reject
+                    });
                 });
             }
             if (url.includes('/plugin-callback/AgentAssistant/')) {
@@ -77,7 +134,7 @@ function harness({ forge = null } = {}) {
             if (name === 'uuid') return { v4: randomUUID };
             if (name === '../../Plugin.js') return { getServiceModule: name =>
                 name === 'ServerProjectForge' && forge ? { delegations: forge } : null };
-            if (name === './forgeLifecycle.js') return localRequire(name);
+            if (name === './forgeLifecycle.js' || name === './delegationStream.js') return localRequire(name);
             if (name === '../../modules/reasoningContentAdapter.js' ||
                 name === './flowlockProtocol.js' ||
                 name === '../../modules/vcpLoop/modelOutputGuard') return localRequire(name);

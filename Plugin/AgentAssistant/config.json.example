@@ -3,7 +3,8 @@
   "contextTtlHours": 24,
   "globalSystemPrompt": "",
   "delegationMaxRounds": 15,
-  "delegationTimeout": 300000,
+  "delegationTimeout": 3600000,
+  "delegationIdleTimeout": 900000,
   "delegationSystemPrompt": "",
   "delegationHeartbeatPrompt": "",
   "agents": [

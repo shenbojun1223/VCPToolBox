@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "enabled": true,
   "placeholder": "{{VCPDynamicTools}}",
   "maxBriefListItems": 120,
@@ -15,10 +15,354 @@
     "categoryAliases": {},
     "descriptionOverrides": {}
   },
+  "summary": {
+    "lightListTokenBudget": 15,
+    "briefTokenBudget": 6,
+    "minBriefTokenBudget": 3
+  },
+  "classification": {
+    "maxCategories": 3,
+    "embeddingThreshold": 0.34,
+    "categoryRules": [
+      {
+        "category": "search/web",
+        "description": "网页搜索、互联网资料查询与网页检索",
+        "keywords": [
+          "web search",
+          "web pages",
+          "search the web",
+          "search web",
+          "google",
+          "tavily",
+          "serp",
+          "网页搜索",
+          "网页检索",
+          "互联网搜索",
+          "网络搜索"
+        ],
+        "parent": "search"
+      },
+      {
+        "category": "search/academic",
+        "description": "学术论文、文献与引用检索",
+        "keywords": [
+          "academic",
+          "paper",
+          "papers",
+          "citation",
+          "citations",
+          "arxiv",
+          "scholar",
+          "学术",
+          "论文",
+          "文献"
+        ],
+        "parent": "search"
+      },
+      {
+        "category": "search/browser",
+        "description": "浏览器自动化、网页导航、页面交互与内容抓取",
+        "keywords": [
+          "browser",
+          "playwright",
+          "puppeteer",
+          "web scraping",
+          "浏览器",
+          "页面交互",
+          "网页抓取"
+        ],
+        "parent": "search"
+      },
+      {
+        "category": "file_code/file_read",
+        "description": "文件读取、目录浏览与本地文件检索",
+        "keywords": [
+          "read files",
+          "read file",
+          "file read",
+          "directory",
+          "filesystem",
+          "file search",
+          "读取文件",
+          "文件读取",
+          "目录",
+          "文件检索"
+        ],
+        "parent": "file_code"
+      },
+      {
+        "category": "file_code/file_edit",
+        "description": "文件编辑、写入文件与补丁应用",
+        "keywords": [
+          "edit files",
+          "edit file",
+          "file edit",
+          "write files",
+          "write file",
+          "patch",
+          "patches",
+          "文件编辑",
+          "编辑文件",
+          "写入文件",
+          "补丁"
+        ],
+        "parent": "file_code"
+      },
+      {
+        "category": "file_code/code_analysis",
+        "description": "代码分析、符号查询、依赖与调用关系分析",
+        "keywords": [
+          "analyze code",
+          "code analysis",
+          "code dependencies",
+          "symbols",
+          "代码分析",
+          "代码依赖",
+          "符号查询",
+          "调用关系"
+        ],
+        "parent": "file_code"
+      },
+      {
+        "category": "file_code/execution",
+        "description": "终端命令、脚本与代码执行",
+        "keywords": [
+          "terminal",
+          "shell",
+          "powershell",
+          "execute code",
+          "run code",
+          "代码执行",
+          "运行脚本",
+          "终端",
+          "执行命令"
+        ],
+        "parent": "file_code"
+      },
+      {
+        "category": "file_code/version_control",
+        "description": "版本控制、Git仓库与代码差异管理",
+        "keywords": [
+          "git",
+          "repository",
+          "repo",
+          "version control",
+          "版本控制",
+          "代码仓库"
+        ],
+        "parent": "file_code"
+      },
+      {
+        "category": "image_media/image_generation",
+        "description": "图像生成、绘画与图片编辑",
+        "keywords": [
+          "image generation",
+          "generate image",
+          "generate images",
+          "text to image",
+          "image editing",
+          "图像生成",
+          "图片生成",
+          "绘图",
+          "图片编辑"
+        ],
+        "parent": "image_media"
+      },
+      {
+        "category": "image_media/image_analysis",
+        "description": "图像识别、OCR与截图视觉分析",
+        "keywords": [
+          "ocr",
+          "image recognition",
+          "image analysis",
+          "screenshot",
+          "图像识别",
+          "图片识别",
+          "截图",
+          "图像分析"
+        ],
+        "parent": "image_media"
+      },
+      {
+        "category": "image_media/tts",
+        "description": "文本转语音、语音合成与朗读",
+        "keywords": [
+          "tts",
+          "text to speech",
+          "text-to-speech",
+          "speech synthesis",
+          "文本转语音",
+          "语音合成",
+          "朗读"
+        ],
+        "parent": "image_media"
+      },
+      {
+        "category": "image_media/transcription",
+        "description": "语音识别、音频转写与字幕",
+        "keywords": [
+          "asr",
+          "transcription",
+          "speech recognition",
+          "语音识别",
+          "音频转写",
+          "字幕"
+        ],
+        "parent": "image_media"
+      },
+      {
+        "category": "image_media/video_generation",
+        "description": "视频生成、文生视频与视频制作",
+        "keywords": [
+          "video generation",
+          "generate video",
+          "generate videos",
+          "text to video",
+          "text-to-video",
+          "视频生成",
+          "生成视频",
+          "文生视频"
+        ],
+        "parent": "image_media"
+      },
+      {
+        "category": "image_media/media_playback",
+        "description": "音乐、音频和视频播放控制",
+        "keywords": [
+          "music",
+          "playback",
+          "audio player",
+          "video player",
+          "音乐",
+          "播放控制",
+          "媒体播放"
+        ],
+        "parent": "image_media"
+      },
+      {
+        "category": "memory_knowledge/retrieval",
+        "description": "知识库检索、RAG与向量召回",
+        "keywords": [
+          "rag",
+          "knowledge",
+          "vector",
+          "知识库",
+          "知识检索",
+          "向量"
+        ],
+        "parent": "memory_knowledge"
+      },
+      {
+        "category": "memory_knowledge/notes",
+        "description": "长期记忆、笔记与日记管理",
+        "keywords": [
+          "memory",
+          "diary",
+          "note",
+          "notes",
+          "记忆",
+          "笔记",
+          "日记"
+        ],
+        "parent": "memory_knowledge"
+      },
+      {
+        "category": "agent_task/agents",
+        "description": "智能代理协作、任务委派与子代理调用",
+        "keywords": [
+          "agent",
+          "agents",
+          "subagent",
+          "代理",
+          "任务委派"
+        ],
+        "parent": "agent_task"
+      },
+      {
+        "category": "agent_task/scheduling",
+        "description": "定时任务、工作流与计划调度",
+        "keywords": [
+          "schedule",
+          "scheduler",
+          "workflow",
+          "cron",
+          "定时",
+          "调度",
+          "工作流",
+          "任务计划"
+        ],
+        "parent": "agent_task"
+      },
+      {
+        "category": "communication/email",
+        "description": "邮件发送、读取与邮箱管理",
+        "keywords": [
+          "email",
+          "mail",
+          "邮件",
+          "邮箱"
+        ],
+        "parent": "communication"
+      },
+      {
+        "category": "communication/messaging",
+        "description": "即时消息、通知推送与社交通信",
+        "keywords": [
+          "message",
+          "notification",
+          "telegram",
+          "wechat",
+          "forum",
+          "消息",
+          "通知",
+          "推送"
+        ],
+        "parent": "communication"
+      },
+      {
+        "category": "data/database",
+        "description": "数据库查询、SQL与结构化数据存储",
+        "keywords": [
+          "database",
+          "sql",
+          "sqlite",
+          "数据库"
+        ],
+        "parent": "data"
+      },
+      {
+        "category": "data/spreadsheet",
+        "description": "电子表格、Excel与CSV数据处理",
+        "keywords": [
+          "csv",
+          "excel",
+          "spreadsheet",
+          "电子表格",
+          "表格处理"
+        ],
+        "parent": "data"
+      },
+      {
+        "category": "data/analysis",
+        "description": "数据分析、统计计算与可视化",
+        "keywords": [
+          "data analysis",
+          "statistics",
+          "visualization",
+          "数据分析",
+          "统计",
+          "可视化"
+        ],
+        "parent": "data"
+      }
+    ]
+  },
   "smallModel": {
     "enabled": true,
-    "useMainConfig": true,
-    "endpoint": "",
-    "model": "gemini-3.8-flash-high"
+    "model": "deepseek-flash",
+    "maxRetries": 2,
+    "retryDelayMs": 250,
+    "maxTokens": 2048,
+    "temperature": 0.1
   }
 }

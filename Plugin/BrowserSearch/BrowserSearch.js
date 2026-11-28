@@ -210,21 +210,48 @@ const blockedPatterns = [
     /unusual traffic/i,
     /verify you are human/i,
     /detected unusual/i,
+    /please solve the challenge below/i,
+    /complete the security check/i,
+    /请解决以下难题/,
+    /百度安全验证/,
     /安全验证/,
     /请输入验证码/,
     /网络不给力/,
     /访问受限/,
     /人机验证/
 ];
-const detectBlock = () => {
+const emptyResultBlockedPatterns = [
+    /one last step/i,
+    /solve the challenge/i,
+    /confirm you are human/i,
+    /are you a robot/i,
+    /not a robot/i
+];
+const detectBlock = (hasResults = false) => {
     const sample = clean([document.title, location.href, document.body?.innerText?.slice(0, 5000)].join(' '));
+    const hostLower = String(location.hostname || '').toLowerCase();
+    const pathLower = String(location.pathname || '').toLowerCase();
+    const isGoogleSorry = /(?:^|\\.)google\\.(?:com|cat|[a-z]{2}|(?:co|com)\\.[a-z]{2})$/i.test(hostLower) && pathLower.startsWith('/sorry');
+    const isBaiduSecCaptcha = hostLower === 'bioc-static.cdn.bcebos.com'
+        || /(?:^|\\.)seccaptcha[^.]*\\.baidu\\.com$/i.test(hostLower)
+        || (hostLower === 'wappass.baidu.com' && /captcha|sec/i.test(pathLower));
+    const urlReason = isGoogleSorry
+        ? 'google_sorry_page'
+        : (isBaiduSecCaptcha ? 'baidu_seccaptcha_page' : null);
     const matched = blockedPatterns.find(pattern => pattern.test(sample));
+    const emptyMatched = !hasResults
+        ? emptyResultBlockedPatterns.find(pattern => pattern.test(sample))
+        : null;
     const captchaElement = document.querySelector(
-        'iframe[src*="recaptcha"], iframe[src*="captcha"], #captcha, .captcha, [class*="captcha"], [id*="captcha"]'
+        'iframe[src*="recaptcha"], iframe[src*="captcha"], iframe[src*="turnstile"], iframe[src*="hcaptcha"], iframe[src*="arkoselabs"], iframe[src*="funcaptcha"], #captcha, .captcha, [class*="captcha"], [id*="captcha"]'
     );
+    const reason = urlReason
+        || (matched ? String(matched) : null)
+        || (emptyMatched ? String(emptyMatched) : null)
+        || (captchaElement ? 'captcha_element_detected' : null);
     return {
-        blocked: Boolean(matched || captchaElement),
-        reason: matched ? String(matched) : (captchaElement ? 'captcha_element_detected' : null)
+        blocked: Boolean(reason),
+        reason
     };
 };
 const selectors = {
@@ -309,7 +336,7 @@ while (results.length === 0 && Date.now() - startedAt < renderWaitMs) {
     await sleep(Math.min(300, renderWaitMs));
     results = collect();
 }
-const block = detectBlock();
+const block = detectBlock(results.length > 0);
 return {
     engineMode: mode,
     requestedEngine: engine,
@@ -350,20 +377,29 @@ function formatSearchMarkdown(payload) {
     if (payload.redirected) {
         lines.push(`- 提示: 搜索引擎根据网络出口、Cookie 或 Profile 偏好发生了区域重定向`);
     }
+    if (payload.blocked) {
+        lines.push(`- 状态: 已触发搜索引擎验证或访问风控拦截${payload.blockReason ? ` (${payload.blockReason})` : ''}`);
+    }
     if (payload.warning) {
         lines.push(`- 警告: ${payload.warning}`);
     }
 
     lines.push('');
-    payload.results.forEach(item => {
-        lines.push(`### ${item.rank}. [${item.title}](${item.url})`);
-        if (item.displayedUrl) lines.push(`> ${item.displayedUrl}`);
-        if (item.snippet) lines.push('', item.snippet);
-        lines.push('');
-    });
+    if (payload.blocked && payload.results.length === 0) {
+        const reasonText = payload.blockReason ? `（命中规则: ${payload.blockReason}）` : '';
+        lines.push('> [!WARNING]');
+        lines.push(`> 搜索引擎返回了人机验证或访问限制页面${reasonText}，本次未获取自然搜索结果。插件不会自动绕过验证，建议更换搜索引擎、切换网络出口，或在托管浏览器中人工完成验证后再重试。`);
+    } else {
+        payload.results.forEach(item => {
+            lines.push(`### ${item.rank}. [${item.title}](${item.url})`);
+            if (item.displayedUrl) lines.push(`> ${item.displayedUrl}`);
+            if (item.snippet) lines.push('', item.snippet);
+            lines.push('');
+        });
 
-    if (payload.results.length === 0) {
-        lines.push('未提取到自然搜索结果。可能是页面结构变化、结果仍在渲染，或搜索引擎返回了验证页面。');
+        if (payload.results.length === 0) {
+            lines.push('未提取到自然搜索结果。可能是页面结构变化、结果仍在渲染，或搜索引擎返回了验证页面。');
+        }
     }
 
     return lines.join('\n').trim();
@@ -912,7 +948,10 @@ module.exports = {
     shutdown,
     _private: {
         buildSearchUrl,
+        buildExtractionScript,
+        buildPayload,
         detectEffectiveEngine,
+        formatSearchMarkdown,
         resolveEngine
     }
 };

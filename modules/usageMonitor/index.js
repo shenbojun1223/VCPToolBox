@@ -648,6 +648,103 @@ function resolveDpapiTokenFile(tokenFilePath) {
     }
 }
 
+const AGY_QUOTA_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
+const AGY_MODELS_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels';
+const AGY_USER_AGENT = 'antigravity/hub/2.23.0 darwin/arm64';
+// Reads the credential blob the official agy CLI maintains and refreshes itself.
+// Target name is supplied via env to keep it out of the command line.
+const AGY_CRED_SCRIPT = [
+    "$ErrorActionPreference='Stop'",
+    'Add-Type -TypeDefinition @"',
+    'using System;using System.Runtime.InteropServices;',
+    'public class VcpAgyCred {',
+    ' [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]',
+    ' public struct CREDENTIAL { public uint Flags; public uint Type; public IntPtr TargetName; public IntPtr Comment;',
+    '  public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten; public uint CredentialBlobSize;',
+    '  public IntPtr CredentialBlob; public uint Persist; public uint AttributeCount; public IntPtr Attributes;',
+    '  public IntPtr TargetAlias; public IntPtr UserName; }',
+    ' [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)]',
+    ' public static extern bool CredRead(string t,uint y,uint f,out IntPtr c);',
+    ' [DllImport("advapi32.dll")] public static extern void CredFree(IntPtr b);',
+    ' public static string Blob(string target){ IntPtr p; if(!CredRead(target,1,0,out p)) return null;',
+    '  var c=(CREDENTIAL)Marshal.PtrToStructure(p,typeof(CREDENTIAL));',
+    '  int n=(int)c.CredentialBlobSize; byte[] b=new byte[n]; Marshal.Copy(c.CredentialBlob,b,0,n); CredFree(p);',
+    '  return System.Text.Encoding.UTF8.GetString(b); }',
+    '}',
+    '"@ -Language CSharp',
+    '$raw = [VcpAgyCred]::Blob($env:VCP_AGY_CRED_TARGET)',
+    'if (-not $raw) { exit 2 }',
+    '$o = $raw | ConvertFrom-Json',
+    '$t = $o.token.access_token',
+    'if (-not $t) { exit 3 }',
+    '[Console]::Out.Write(($t + "`n" + [string]$o.token.expiry + "`n" + [string]$o.id_token_email))'
+].join('\n');
+
+const agyCredentialCache = new Map();
+function readAgyCredential(credentialTarget) {
+    if (typeof credentialTarget !== 'string' || !credentialTarget.trim()) return null;
+    const target = credentialTarget.trim();
+    if (!/^[A-Za-z0-9:_.@-]{1,128}$/.test(target)) return null;
+    const cached = agyCredentialCache.get(target);
+    if (cached && Date.now() < cached.expiresAt) return cached.value;
+    try {
+        const encoded = Buffer.from(AGY_CRED_SCRIPT, 'utf16le').toString('base64');
+        const out = execFileSync('powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+                encoding: 'utf8',
+                timeout: 8000,
+                windowsHide: true,
+                env: { ...process.env, VCP_AGY_CRED_TARGET: target }
+            });
+        const parts = String(out).split('\n');
+        const token = String(parts[0] || '').trim();
+        if (!token) return null;
+        const expiryMs = Date.parse(String(parts[1] || '').trim());
+        const value = {
+            token,
+            expiresAtMs: Number.isFinite(expiryMs) ? expiryMs : null,
+            email: String(parts[2] || '').trim() || null
+        };
+        // Short cache only: the OAuth access token lives ~1h and the CLI rotates it.
+        agyCredentialCache.set(target, { value, expiresAt: Date.now() + 60 * 1000 });
+        return value;
+    } catch (_) {
+        return null;
+    }
+}
+
+async function fetchAgyDirectWindows(httpTransport, credentialTarget, projectId) {
+    const cred = readAgyCredential(credentialTarget);
+    if (!cred) return { windows: null, errorCode: 'AGY_CREDENTIAL_UNAVAILABLE', email: null };
+    if (cred.expiresAtMs !== null && cred.expiresAtMs <= Date.now()) {
+        return { windows: null, errorCode: 'AGY_TOKEN_EXPIRED', email: cred.email };
+    }
+    const headers = {
+        'Authorization': `Bearer ${cred.token}`,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': AGY_USER_AGENT
+    };
+    const body = JSON.stringify({ project: projectId || 'aicode-consumers' });
+    const [sumResp, modResp] = await Promise.all([
+        httpTransport({ url: AGY_QUOTA_ENDPOINT, method: 'POST', headers, body }).catch(() => null),
+        httpTransport({ url: AGY_MODELS_ENDPOINT, method: 'POST', headers, body }).catch(() => null)
+    ]);
+    // parseAntigravityLiveWindows expects the CPAMP api-call envelope, so wrap the
+    // direct response in the same shape rather than duplicating bucket parsing.
+    const wrap = resp => (resp && resp.ok && resp.data)
+        ? { status_code: resp.status, body: resp.data }
+        : null;
+    const windows = parseAntigravityLiveWindows(wrap(sumResp), wrap(modResp));
+    if (windows.length > 0) return { windows, errorCode: null, email: cred.email };
+    const status = sumResp && typeof sumResp.status === 'number' ? sumResp.status : null;
+    return {
+        windows: null,
+        errorCode: status ? `AGY_HTTP_${status}` : 'AGY_REQUEST_FAILED',
+        email: cred.email
+    };
+}
+
 function loadDiskConfigEnv() {
     try {
         const envPath = path.join(__dirname, '..', '..', 'config.env');
@@ -981,6 +1078,51 @@ function createUsageMonitorService(options = {}) {
             }
 
             if (provider === 'codex' || provider === 'antigravity') {
+                // Direct agy CLI path: the official CLI owns and rotates the OAuth
+                // credential, so no CPA reverse proxy auth entry is required.
+                if (provider === 'antigravity' && typeof rawAcct.agyCredentialTarget === 'string'
+                        && rawAcct.agyCredentialTarget.trim()) {
+                    const direct = await fetchAgyDirectWindows(
+                        httpTransport, rawAcct.agyCredentialTarget, rawAcct.projectId);
+                    if (direct.windows && direct.windows.length > 0) {
+                        const card = {
+                            ...baseCard,
+                            source: 'agy-cli',
+                            status: 'ok',
+                            observedAt: new Date(nowMs).toISOString(),
+                            scopeLabel: rawAcct.scopeLabel || direct.email || baseCard.scopeLabel,
+                            windows: direct.windows,
+                            errorCode: null,
+                            notice: 'Antigravity 实时配额（agy CLI 凭据直连）'
+                        };
+                        lastGoodAccountByKey.set(idKey, card);
+                        results.push(card);
+                        continue;
+                    }
+                    // Only fall through to CPAMP when a mapping actually exists.
+                    if (!rawAcct.queryAccount || !rawAcct.queryAccount.row_key) {
+                        const lastGood = lastGoodAccountByKey.get(idKey);
+                        if (lastGood) {
+                            results.push({
+                                ...lastGood,
+                                status: 'stale',
+                                errorCode: direct.errorCode,
+                                notice: 'agy CLI 配额读取失败（保留上次观测结果）'
+                            });
+                        } else {
+                            results.push({
+                                ...baseCard,
+                                source: 'agy-cli',
+                                status: 'error',
+                                errorCode: direct.errorCode,
+                                notice: direct.errorCode === 'AGY_CREDENTIAL_UNAVAILABLE'
+                                    ? '未能读取 agy CLI 凭据（需与 CLI 同一 Windows 用户且已登录）'
+                                    : 'agy CLI 配额接口返回异常'
+                            });
+                        }
+                        continue;
+                    }
+                }
                 if (!rawAcct.queryAccount || !rawAcct.queryAccount.row_key || (cpampError && cpampError.unconfigured)) {
                     results.push({
                         ...baseCard,

@@ -229,17 +229,42 @@ ${showURL ? '5. 严格溯源：每一条重要信息必须附带来源 URL。如
 
         // 尝试解析并替换 Vertex 代理 URL
         try {
-            const metadata = response.data.choices[0].message?.grounding_metadata || response.data.choices[0]?.grounding_metadata;
+            const choice = response.data.choices[0];
+            const metadata = choice?.message?.grounding_metadata || choice?.grounding_metadata;
+            const annotations = Array.isArray(choice?.message?.annotations) ? choice.message.annotations : [];
+
+            // 收集来自 grounding_metadata 或 OpenAI 兼容 annotations(url_citation) 的引证条目并按 URI 去重
+            const rawCitationItems = [];
+            const seenCitationUris = new Set();
+            const pushCitationItem = (uri, title) => {
+                if (!uri || typeof uri !== 'string') return;
+                const cleanUri = uri.trim();
+                if (!cleanUri || seenCitationUris.has(cleanUri)) return;
+                seenCitationUris.add(cleanUri);
+                rawCitationItems.push({ uri: cleanUri, title: title || '参考来源' });
+            };
+
+            if (metadata && Array.isArray(metadata.grounding_chunks)) {
+                for (const chunk of metadata.grounding_chunks) {
+                    if (chunk?.web?.uri) {
+                        pushCitationItem(chunk.web.uri, chunk.web.title);
+                    }
+                }
+            }
+            for (const ann of annotations) {
+                const cite = ann?.type === 'url_citation' ? ann.url_citation : null;
+                if (cite?.url) {
+                    pushCitationItem(cite.url, cite.title);
+                }
+            }
 
             // 1. 提取正文中所有可能的 Vertex 重定向 URL (包括没有协议头的)
             // 修复：[a-zA-Z0-9_=-] 中的 _=- 会被解释为无效范围，改为 [\w\-=]+
             const vertexUrlRegex = /(?:https?:\/\/)?vertexaisearch\.cloud\.google\.com\/grounding-api-redirect\/[\w\-=]+/g;
             const foundUrls = content.match(vertexUrlRegex) || [];
 
-            // 2. 提取 grounding_metadata 中的 URL
-            const metadataUrls = (metadata && metadata.grounding_chunks)
-                ? metadata.grounding_chunks.filter(chunk => chunk.web).map(chunk => chunk.web.uri)
-                : [];
+            // 2. 提取引证元数据中的 URL（仅在需要展示 URL 或正文中出现重定向链接时解析跳转，避免额外网络开销）
+            const metadataUrls = showURL ? rawCitationItems.map(item => item.uri) : [];
 
             // 合并并去重
             const allVertexUrls = [...new Set([...foundUrls, ...metadataUrls])];
@@ -260,17 +285,12 @@ ${showURL ? '5. 严格溯源：每一条重要信息必须附带来源 URL。如
                 }
             }
 
-            // 4. 构建引证来源列表 (仅在要求 showURL 时使用 metadata)
-            if (showURL && metadata && metadata.grounding_chunks) {
-                const citations = metadata.grounding_chunks
-                    .map((chunk, index) => {
-                        if (chunk.web) {
-                            const realUrl = urlMap.get(chunk.web.uri) || chunk.web.uri;
-                            return `[cite: ${index + 1}] ${chunk.web.title}: ${realUrl}`;
-                        }
-                        return null;
-                    })
-                    .filter(c => c !== null);
+            // 4. 构建引证来源列表 (支持 grounding_metadata 与 annotations 双路径)
+            if (showURL && rawCitationItems.length > 0) {
+                const citations = rawCitationItems.map((item, index) => {
+                    const realUrl = urlMap.get(item.uri) || item.uri;
+                    return `[cite: ${index + 1}] ${item.title}: ${realUrl}`;
+                });
 
                 if (citations.length > 0) {
                     content += `\n\n**API 自动引证来源 (已解析真实URL):**\n${citations.join('\n')}`;

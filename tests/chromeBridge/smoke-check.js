@@ -438,14 +438,21 @@ assert.match(commandDescriptions.get('get_page_image'), /IMG1/);
 assert.match(commandDescriptions.get('hover'), /ELEMENT_OCCLUDED/);
 assert.match(commandDescriptions.get('wait_for'), /dom_stable/);
 
-const contentScripts = extensionManifest.content_scripts[0].js;
-assert.deepStrictEqual(contentScripts, [
+const mainContentScripts = extensionManifest.content_scripts.find(item => item.world === 'MAIN');
+const isolatedContentScripts = extensionManifest.content_scripts.find(item => !item.world || item.world === 'ISOLATED');
+assert(mainContentScripts, 'extension manifest 缺少 MAIN world content_scripts 条目');
+assert(isolatedContentScripts, 'extension manifest 缺少 ISOLATED world content_scripts 条目');
+assert.deepStrictEqual(mainContentScripts.js, [
+    'webcore/comfyui-main-world-bridge.js'
+]);
+assert.deepStrictEqual(isolatedContentScripts.js, [
     'webcore/web-agent-protocol.js',
     'webcore/web-agent-page-core.js',
+    'webcore/comfyui-page-adapter.js',
     'webcore/web-agent-page-runtime-core.js',
     'content_script.js'
 ]);
-for (const injectedFile of contentScripts) {
+for (const injectedFile of [...mainContentScripts.js, ...isolatedContentScripts.js]) {
     assert.match(
         background,
         new RegExp(`['"]${injectedFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]`),
@@ -453,9 +460,23 @@ for (const injectedFile of contentScripts) {
     );
 }
 
+const webAgentCore = require(files.coreIndex);
+const coreCapabilities = webAgentCore.getCapabilityCatalog();
+assert.strictEqual(webAgentCore.versions.chromeBridgeProtocolVersion, 3);
+assert.strictEqual(webAgentCore.versions.protocolVersion, 1);
+assert(
+    typeof webAgentCore.versions.pageRuntimeVersion === 'string' &&
+    webAgentCore.versions.pageRuntimeVersion.length > 0,
+    'pageRuntimeVersion 必须为非空版本字符串'
+);
+assert(
+    Array.isArray(coreCapabilities) && coreCapabilities.length > 0,
+    'coreCapabilities 必须为非空能力列表'
+);
+
 console.log('ChromeBridge Web Agent Core 脚本级冒烟检查通过');
 console.log(JSON.stringify({
-    protocolVersion: 3,
+    protocolVersion: webAgentCore.versions.chromeBridgeProtocolVersion,
     agentViewFormat: 'grounded-markdown-v1',
     pluginVersion: pluginManifest.version,
     defaultRedaction: true,
@@ -466,8 +487,8 @@ console.log(JSON.stringify({
     enterObservationMs: 3000,
     navigationRetry: 'read-only-commands-only',
     fixture: path.relative(root, files.fixture),
-    webAgentProtocolVersion: 1,
-    pageRuntimeVersion: '0.3.0',
-    coreCapabilityCount: 71,
+    webAgentProtocolVersion: webAgentCore.versions.protocolVersion,
+    pageRuntimeVersion: webAgentCore.versions.pageRuntimeVersion,
+    coreCapabilityCount: coreCapabilities.length,
     checkedJavaScriptFiles: checkedJavaScriptFiles.length
 }, null, 2));

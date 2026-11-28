@@ -130,9 +130,7 @@ const basicAuth = require('basic-auth');
 const cors = require('cors'); // 引入 cors 模块
 
 const BLACKLIST_FILE = path.join(__dirname, 'ip_blacklist.json');
-const MAX_API_ERRORS = 5;
 let ipBlacklist = [];
-const apiErrorCounts = new Map();
 
 const loginAttempts = new Map();
 const tempBlocks = new Map();
@@ -671,37 +669,6 @@ app.use((req, res, next) => {
     }
     next();
 });
-
-// 新增：处理API错误并更新IP计数
-function handleApiError(req) {
-    let clientIp = req.ip;
-    if (clientIp && clientIp.substr(0, 7) === "::ffff:") {
-        clientIp = clientIp.substr(7);
-    }
-
-    // Don't blacklist the server itself.
-    if (clientIp === '127.0.0.1' || clientIp === '::1') {
-        console.log(`[Security] Ignored an API error from the local server itself (IP: ${clientIp}). This is to prevent self-blocking.`);
-        return;
-    }
-
-    if (!clientIp || ipBlacklist.includes(clientIp)) {
-        return; // 如果IP无效或已在黑名单中，则不处理
-    }
-
-    const currentErrors = (apiErrorCounts.get(clientIp) || 0) + 1;
-    apiErrorCounts.set(clientIp, currentErrors);
-    console.log(`[Security] IP ${clientIp} 出现API错误，当前计次: ${currentErrors}/${MAX_API_ERRORS}`);
-
-    if (currentErrors >= MAX_API_ERRORS) {
-        if (!ipBlacklist.includes(clientIp)) {
-            ipBlacklist.push(clientIp);
-            console.log(`[Security] IP ${clientIp} 已达到错误上限，已加入黑名单。`);
-            saveBlacklist(); // 异步保存，不阻塞当前请求
-            apiErrorCounts.delete(clientIp); // 从计数器中移除
-        }
-    }
-}
 
 // 新增：IP黑名单中间件
 app.use((req, res, next) => {
@@ -1410,7 +1377,7 @@ app.post('/v1/human/tool', async (req, res) => {
 
     } catch (error) {
         console.error('[Human Tool Exec] Error processing direct tool call:', error.message);
-        handleApiError(req); // 新增：处理API错误计数
+        // 插件异常（如服务启动失败、超时）不是客户端攻击，不应触发 IP 封禁。
 
         let errorObject;
         try {

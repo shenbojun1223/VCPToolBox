@@ -25,7 +25,7 @@ BrowserSearch 是一个 `hybridservice + direct` 插件。它不调用搜索 API
 VCP_BROWSER_RUNTIME_ENABLED=true
 ```
 
-3. ChromeBridge 能正常启动 managed Chrome，且扩展通过 managed token 校验。
+3. ChromeBridge 能正常启动 managed Chrome，且扩展通过 managed token 校验（`VCP_BROWSER_EXECUTABLE_PATH` 留空时，`browserRuntimeManager` 在加载扩展场景下会自动优先使用本机 Puppeteer 缓存中最新版本的 Chrome for Testing，以避开正式版 Chrome 137+ 对 `--load-extension` 的限制）。
 4. 托管 Chrome 必须有足够标签页槽位；上限由根配置控制：
 
 ```env
@@ -201,10 +201,10 @@ BROWSER_SEARCH_CLOSE_TAB_AFTER_SEARCH=true
 
 持久化 Profile 可以保留 Cookie、语言、地区偏好、同意状态和正常浏览器缓存，相比无状态 HTTP 抓取更接近普通浏览器访问，但不能保证不会触发搜索引擎风控。
 
-插件不会尝试绕过 CAPTCHA 或人机验证。检测到验证页时会：
+插件不会尝试绕过 CAPTCHA 或人机验证。目前已覆盖 Google `/sorry`、百度安全验证/`seccaptcha`/`wappass`、Bing 中英文挑战页（“请解决以下难题” / “Please solve the challenge below” / 零结果下的 “One last step” 等）及常见验证码组件（reCAPTCHA / Turnstile / hCaptcha / Arkose / FunCaptcha）。检测到验证页时会：
 
-- 返回 `blocked=true`；
-- 给出 `blockReason`；
+- 返回 `blocked=true` 与具体命中规则 `blockReason`；
+- 在零结果时输出明确的 `> [!WARNING]` 风控拦截提示（而非模糊的空结果提示）；
 - 不把验证页写入缓存；
 - 不自动点击或破解验证控件。
 
@@ -212,8 +212,8 @@ BROWSER_SEARCH_CLOSE_TAB_AFTER_SEARCH=true
 
 ## 服务器测试建议
 
-1. 重启主服务。direct 插件不自动热重载。
-2. 先调用 ChromeBridge 的 `browser_status`，确认 runtime `running=true`，且存在 `managedTokenValid=true` 的 managed client。
+1. 在干净环境中重启主服务（direct 插件不自动热重载；若由 PM2 托管且此前缓存了 `VCP_BROWSER_RUNTIME_ENABLED=false`，需先删除旧 PM2 进程再重新启动，例如运行 `一键启动服务器start_server.bat`）。
+2. 先调用 ChromeBridge 的 `browser_status`，确认 `runtime.enabled=true`；首次检索或调用 `open_chrome` 后确认 `running=true` 且存在 `managedTokenValid=true` 的 managed client。
 3. 调用 BrowserSearch 的 `status`。
 4. 先测试 `bing_cn` 单查询。
 5. 再测试 `bing_global`，观察 `effectiveEngine` 与 `redirected`。

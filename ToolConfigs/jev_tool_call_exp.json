@@ -19,7 +19,7 @@
           "plugin": "YouSearch",
           "aliases": ["yousearch", "you.com", "you搜索", "优搜索"],
           "fixedArgs": {
-            "research_effort": "standard"
+            "research_effort": "lite"
           }
         },
         "google": {
@@ -206,6 +206,20 @@
           ],
           "fixedArgs": {
             "command": "AttachFlowlockToTopic"
+          }
+        },
+        "restart_main": {
+          "plugin": "ServerPowerShellExecutor",
+          "aliases": [
+            "重启后端",
+            "重启服务",
+            "延时重启",
+            "重启vcp",
+            "重启main"
+          ],
+          "scriptPath": "scripts/restart-main.cjs",
+          "fixedArgs": {
+            "executionType": "blocking"
           }
         },
         "music_controller": {

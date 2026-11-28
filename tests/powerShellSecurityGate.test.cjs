@@ -28,9 +28,9 @@ function decision(name) {
 
 async function runGate(args, result, expectedCode = FAKE_CODE, execution = {}) {
     const stdin = new EventEmitter();
-    const calls = { checks: [], spawns: [], writes: [], exits: [], out: [], err: [] };
+    const calls = { checks: [], spawns: [], native: [], writes: [], exits: [], out: [], err: [] };
     const fakeProcess = {
-        stdin, env: { DECRYPTED_AUTH_CODE: expectedCode },
+        stdin, env: { DECRYPTED_AUTH_CODE: expectedCode, SystemRoot: 'C:\\Windows' },
         exit: code => calls.exits.push(code)
     };
     const fakeFs = {
@@ -61,9 +61,21 @@ async function runGate(args, result, expectedCode = FAKE_CODE, execution = {}) {
         return child;
     };
     const fakeRequire = name => {
+        if (name === './developmentReads') return {
+            plan: require('../Plugin/PowerShellExecutor/developmentReads').plan,
+            run: async op => {
+                calls.native.push({ kind: op.kind });
+                if (execution.probeError) throw Object.assign(new Error('fake endpoint error'), { diagnosticCode: execution.probeError });
+                return '{"ok":true,"scope":"local_admission_not_upstream_health"}';
+            }
+        };
         if (name === 'fs') return fakeFs;
         if (name === 'child_process') return {
-            spawn: fakeSpawn, execSync: () => { throw new Error('NO_REAL_EXECUTION'); }
+            spawn: fakeSpawn, execSync: () => { throw new Error('NO_REAL_EXECUTION'); },
+            execFile: (file, argv, opts, cb) => {
+                calls.native.push({ file, argv, opts });
+                cb(null, 'FAKE SERVICE STATUS');
+            }
         };
         if (name === 'dotenv') return { config: () => {} };
         if (name === 'os') return { platform: () => 'win32', tmpdir: () => 'X:\\fake-tmp' };
@@ -283,13 +295,20 @@ test('authorized success has no misleading authorization warning', async () => {
     assert.equal(result.err.some(line => /需要验证码授权|AUTH_/.test(line)), false);
 });
 
-test('supplied wrong code on an ordinary command is still rejected', async () => {
-    const result = await runGate({
-        command: 'Write-Output ok', tool_password: 'wrong-unit-code'
-    }, decision('Write-Output'));
-    assert.equal(result.spawns.length, 0);
-    assertDiagnostic(result, 'AUTH_INVALID', 'authorization', ['wrong-unit-code']);
-});
+for (const field of ['tool_password', 'requireAdmin']) {
+    test(`allow ignores a stale ${field} with or without a host code`, async () => {
+        for (const hostCode of [FAKE_CODE, '']) {
+            const result = await runGate({
+                command: 'Write-Output ok', [field]: 'wrong-unit-code'
+            }, decision('Write-Output'), hostCode);
+            assert.equal(result.checks.length, 1);
+            assert.equal(result.spawns.length, 1);
+            assert.deepEqual(result.exits, []);
+            assert.equal(JSON.parse(result.out.at(-1)).status, 'success');
+            assert.equal([...result.out, ...result.err].join('').includes('wrong-unit-code'), false);
+        }
+    });
+}
 
 test('requireAdmin legacy credential alias keeps the same authorization semantics', async () => {
     const result = await runGate({
@@ -297,4 +316,164 @@ test('requireAdmin legacy credential alias keeps the same authorization semantic
     }, decision('Invoke-Expression'));
     assert.equal(result.spawns.length, 1);
     assert.deepEqual(result.exits, []);
+});
+
+test('local service status uses a pinned native reader, no shell and no code', async () => {
+    const r = await runGate({ command: 'sc.exe query EventLog' }, decision('sc.exe'), '');
+    assert.equal(r.checks.length, 1);
+    assert.equal(r.native.length, 1);
+    assert.equal(r.native[0].file, 'C:\\Windows\\System32\\sc.exe');
+    assert.deepEqual(Array.from(r.native[0].argv), ['query', 'EventLog']);
+    assert.equal(r.native[0].opts.shell, false);
+    assert.deepEqual(Object.keys(r.native[0].opts.env), ['SystemRoot']);
+    assert.equal(r.spawns.length + r.writes.length + r.exits.length, 0);
+    assert.equal(JSON.parse(r.out.at(-1)).status, 'success');
+});
+
+test('other verbs, compound, remote, dynamic and background requests retain their gate', async () => {
+    for (const args of [
+        { command: 'sc.exe query' }, { command: 'sc.exe query EventLog extra' },
+        { command: 'sc.exe query $name' }, { command: 'sc.exe query EventLog\n' },
+        { command: 'sc.exe \\\\host query EventLog' },
+        { command: 'sc.exe query EventLog | Out-String' },
+        { command: 'sc.exe stop FakeUnitTestService' },
+        { command: 'sc.exe query EventLog', executionType: 'background' },
+        { command1: 'sc.exe query EventLog', command2: 'Write-Output ok' }
+    ]) {
+        const r = await runGate(args, decision('sc.exe'));
+        assert.equal(r.native.length + r.spawns.length + r.writes.length, 0);
+        assertDiagnostic(r, 'AUTH_REQUIRED', 'authorization');
+    }
+});
+
+test('local status never overrides explicit policy or parser review', async () => {
+    const parsed = { version: 1, results: [{ errors: [], facts: [
+        { kind: 'command', name: 'sc.exe', resolved: 'sc.exe', inlineBlock: false,
+          dotSource: false, providerReference: false, automationType: false, line: 1, column: 1 }
+    ] }] };
+    for (const [result, code, stage] of [
+        [security.evaluateFacts(parsed, [], ['sc']), 'AUTH_REQUIRED', 'authorization'],
+        [security.evaluateFacts(parsed, ['sc'], []), 'COMMAND_FORBIDDEN', 'security'],
+        [security.evaluateFacts(null, [], []), 'AUTH_REQUIRED', 'authorization']
+    ]) {
+        const r = await runGate({ command: 'sc.exe query EventLog' }, result);
+        assert.equal(r.native.length + r.spawns.length + r.writes.length, 0);
+        assertDiagnostic(r, code, stage);
+    }
+});
+
+const bridgeHealth = 'Invoke-RestMethod -Uri http://127.0.0.1:8799/health';
+test('registered health read reaches native reader without a code and never starts a shell', async () => {
+    const r = await runGate({ command: bridgeHealth }, decision('Invoke-RestMethod'), '');
+    assert.equal(r.checks.length, 1);
+    assert.equal(r.native[0].kind, 'bridge-health');
+    assert.equal(r.spawns.length + r.writes.length + r.exits.length, 0);
+    assert.equal(JSON.parse(r.out.at(-1)).status, 'success');
+});
+test('health endpoint authorization has a separate execution diagnostic', async () => {
+    const r = await runGate({command: bridgeHealth}, decision('Invoke-RestMethod'), '', {probeError:'PROBE_ACCESS_DENIED'});
+    assertDiagnostic(r, 'PROBE_ACCESS_DENIED', 'execution');
+    assert.equal(r.spawns.length, 0);
+});
+test('health read never admits a mixed batch, explicit policy, or parser failure before authorization', async () => {
+    const facts = names => ({ version: 1, results: names.map(name => ({ errors: [], facts: [
+        { kind: 'command', name, resolved:name, inlineBlock:false, dotSource:false,
+          providerReference:false, automationType:false, line:1, column:1 }
+    ] })) });
+    for (const [args, checked, code] of [
+        [{command1:bridgeHealth, command2:'Remove-Item FakeTestPath'}, security.evaluateFacts(facts(['Invoke-RestMethod','Remove-Item']), [], auth),'AUTH_REQUIRED'],
+        [{command1:bridgeHealth, command2:'Stop-Service FakeTestService'}, security.evaluateFacts(facts(['Invoke-RestMethod','Stop-Service']), [], auth),'AUTH_REQUIRED'],
+        [{command:bridgeHealth},security.evaluateFacts(facts(['Invoke-RestMethod']), [], ['Invoke-RestMethod']),'AUTH_REQUIRED'],
+        [{command:bridgeHealth},security.evaluateFacts(facts(['Invoke-RestMethod']), ['Invoke-RestMethod'], []),'COMMAND_FORBIDDEN'],
+        [{command:bridgeHealth},security.evaluateFacts(null, [], []),'AUTH_REQUIRED'],
+        [{command:bridgeHealth, executionType:'background'}, decision('Invoke-RestMethod'),'AUTH_REQUIRED']
+    ]) {
+        const r = await runGate(args, checked);
+        assert.equal(r.native.length + r.spawns.length + r.writes.length, 0);
+        assertDiagnostic(r, code, code === 'COMMAND_FORBIDDEN' ? 'security' : 'authorization');
+    }
+});
+
+function nativePolicy(names, forbiddenNames = [], authNames = []) {
+    return security.evaluateFacts({ version: 1, results: names.map(name => ({ errors: [], facts: [
+        { kind: 'command', name, resolved: name, inlineBlock: false, dotSource: false,
+          providerReference: false, automationType: false, line: 1, column: 1 }
+    ] })) }, forbiddenNames, authNames);
+}
+test('extended native reads accept just the registered argv and never invoke a shell', async () => {
+    for (const [command, exe, argv] of [
+        ['sc.exe queryex EventLog','sc.exe',['queryex','EventLog']],
+        ['sc.exe getdisplayname EventLog','sc.exe',['getdisplayname','EventLog']],
+        ['curl.exe --version','curl.exe',['--disable','--version']],
+        ['curl.exe --help','curl.exe',['--disable','--help']],
+        ['reg.exe /?','reg.exe',['/?']], ['schtasks.exe /?','schtasks.exe',['/?']]
+    ]) {
+        const r = await runGate({ command }, nativePolicy([exe]), '');
+        assert.equal(r.native.length, 1);
+        assert.equal(r.native[0].file, 'C:\\Windows\\System32\\' + exe);
+        assert.equal(r.native[0].opts.cwd, 'C:\\Windows\\System32');
+        assert.equal(r.native[0].opts.shell, false);
+        assert.deepEqual(Array.from(r.native[0].argv), argv);
+        assert.equal(r.spawns.length + r.writes.length + r.exits.length, 0);
+    }
+});
+test('a batch of known read operations may run without a code; no partial execution on policy failure', async () => {
+    const args = {command1:'sc.exe queryex EventLog',command2:'curl.exe --version'};
+    const names = ['sc.exe','curl.exe'];
+    const r = await runGate(args, nativePolicy(names));
+    assert.equal(r.native.length, 2);
+    assert.equal(r.spawns.length + r.writes.length + r.exits.length, 0);
+    assert.equal(JSON.parse(r.out.at(-1)).status, 'success');
+    for (const [attempt, facts, expected] of [
+        [args, nativePolicy(names, [], ['curl']), 'AUTH_REQUIRED'],
+        [args, nativePolicy(names, ['curl']), 'COMMAND_FORBIDDEN'],
+        [{...args,command2:'Stop-Service FakeService'},nativePolicy(['sc.exe','Stop-Service']), 'AUTH_REQUIRED'],
+        [{...args,command2:'Remove-Item FakeFile'},nativePolicy(['sc.exe','Remove-Item'], [], ['Remove-Item']), 'AUTH_REQUIRED'],
+        [{command:'curl.exe --help extra'},nativePolicy(['curl.exe']), 'AUTH_REQUIRED'],
+        [{command:'net.exe help'},nativePolicy(['net.exe'], [], ['net']), 'AUTH_REQUIRED'],
+        [args,security.evaluateFacts(null, [], []), 'AUTH_REQUIRED']
+    ]) {
+        const out = await runGate(attempt, facts);
+        assert.equal(out.native.length + out.spawns.length + out.writes.length, 0);
+        assertDiagnostic(out, expected, expected === 'COMMAND_FORBIDDEN' ? 'security' : 'authorization');
+    }
+});
+
+test('ordinary time, process and service reads compose with a reviewed native reader', async () => {
+    const cmds = ['Get-Date -Format o', 'sc.exe query EventLog', 'Get-Process -Name node',
+        'Get-Process -Id 12', 'Get-Service -Name EventLog', 'Get-Date'];
+    const names = ['Get-Date','sc.exe','Get-Process','Get-Process','Get-Service','Get-Date'];
+    const args = Object.fromEntries(cmds.map((c,i) => ['command' + (i+1),c]));
+    const r = await runGate(args, nativePolicy(names), '');
+    assert.equal(r.checks.length, 1);
+    assert.equal(r.native.length, cmds.length);
+    assert.equal(r.spawns.length + r.writes.length + r.exits.length, 0);
+    assert.equal(JSON.parse(r.out.at(-1)).status, 'success');
+    for (const [i,suffix] of [[0,"Get-Date -Format 'o'"],[2,"Get-Process -Name 'node'"],[3,'Get-Process -Id 12'],
+        [4,"Get-Service -Name 'EventLog'"],[5,'Get-Date']]) {
+        const p = r.native[i];
+        assert.equal(p.file,'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+        assert.equal(p.opts.shell,false);
+        assert.ok(p.argv.includes('-NoProfile'));
+        assert.ok(p.argv.at(-1).endsWith(suffix));
+    }
+});
+test('mixed reads reject unregistered shapes and unaccounted findings before the first child', async () => {
+    const args = {command1:'sc.exe query EventLog', command2:'Get-Date'};
+    const base = nativePolicy(['sc.exe','Get-Date']);
+    for (const [input,result,expected] of [
+        [args,nativePolicy(['sc.exe','Get-Date'],[],['Get-Date']),'AUTH_REQUIRED'],
+        [args,nativePolicy(['sc.exe','Get-Date'],['Get-Date']),'COMMAND_FORBIDDEN'],
+        [args,{...base,diagnostics:[...base.diagnostics,{...base.diagnostics[0],commandIndex:7}]},'AUTH_REQUIRED'],
+        [args,{...base,diagnostics:[...base.diagnostics,...base.diagnostics]},'AUTH_REQUIRED'],
+        [{...args,command2:'Get-Process -Name *'},nativePolicy(['sc.exe','Get-Process']),'AUTH_REQUIRED'],
+        [{...args,command2:'Get-Date | Out-String'},base,'AUTH_REQUIRED'],
+        [{...args,command2:'Get-Date -Format custom'},base,'AUTH_REQUIRED'],
+        [{...args,command2:'Get-Date',command3:'Stop-Service Example'},nativePolicy(['sc.exe','Get-Date','Stop-Service']),'AUTH_REQUIRED'],
+        [{...args,command3:'Remove-Item TestFixture'},nativePolicy(['sc.exe','Get-Date','Remove-Item'],[],['Remove-Item']),'AUTH_REQUIRED']
+    ]) {
+        const r = await runGate(input,result);
+        assert.equal(r.native.length + r.spawns.length + r.writes.length,0);
+        assertDiagnostic(r,expected,expected === 'COMMAND_FORBIDDEN' ? 'security' : 'authorization');
+    }
 });

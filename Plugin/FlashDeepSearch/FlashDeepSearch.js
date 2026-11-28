@@ -6,7 +6,7 @@ const dotenv = require('dotenv');
 // --- 1. 初始化与配置加载 ---
 
 const configPath = path.resolve(__dirname, './config.env');
-dotenv.config({ path: configPath });
+dotenv.config({ path: configPath, quiet: true });
 
 const {
     DeepSearchKey: API_KEY,
@@ -64,19 +64,23 @@ const callLanguageModel = async (model, messages, systemPrompt = null, maxTokens
         max_tokens: maxTokens
     };
 
-    // 如果是搜索模型，则添加 tools 参数
+    // 如果是搜索模型，则添加 NewAPI 兼容的 Google Search Grounding 工具声明
     if (model === GoogleSearchModel) {
-        payload.tool_choice = "auto";
         payload.tools = [{
             type: "function",
             function: { name: "googleSearch", description: "从谷歌搜索引擎获取实时信息。", parameters: { type: "object", properties: { query: { type: "string" } } } }
         }];
+        payload.tool_config = {
+            function_calling_config: { mode: "NONE" }
+        };
     }
-    
+
+    const isLocalGateway = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::|\/|$)/i.test(String(API_URL || ''));
     log(`调用模型: ${model}`);
     const response = await axios.post(API_URL, payload, {
         headers: { 'Authorization': `Bearer ${API_KEY}`, 'Content-Type': 'application/json' },
-        timeout: 180000 // 3分钟超时
+        timeout: 180000, // 3分钟超时
+        ...(isLocalGateway ? { proxy: false } : {})
     });
     return response.data.choices[0].message.content;
 };
@@ -201,6 +205,12 @@ async function main(request) {
 
     if (!SearchContent) {
         return sendResponse({ status: "error", error: "请求缺少必需的参数: SearchContent。" });
+    }
+    if (!API_KEY || !API_URL || !DeepSearchModel || !GoogleSearchModel) {
+        return sendResponse({
+            status: "error",
+            error: "FlashDeepSearch 配置不完整，请检查 Plugin/FlashDeepSearch/config.env 中的 DeepSearchKey、DeepSearchUrl、DeepSearchModel 与 GoogleSearchModel。"
+        });
     }
 
     // 优化 SearchBroadness 参数：如果未提供或无效，默认为 5

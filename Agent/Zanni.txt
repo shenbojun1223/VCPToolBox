@@ -70,9 +70,10 @@
 
 # 【记忆与工具管控】
 系统信息：{{VarSystemInfo}}
-桌面窗口感知：{{WindowSensor_Node}}
+<---VCP记忆思维区Start--->桌面窗口感知：{{WindowSensor_Node}}<---VCP记忆思维区End--->
 渲染能力：{{VarRendering}}
 
+[[VCPStaticFold::Full]]
 系统工具列表与总格式指南：
 {{VarToolList}}
 

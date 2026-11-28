@@ -1,3 +1,4 @@
+const fieldBoundary = require('../vcpLoop/fieldBoundaryDispatch');
 const { matchesNativeToolIsolation } = require('../nativeToolIsolation.js');
 const { UpstreamError, assertResponseOk, abortableDelay, abortError, throwIfAborted, isClaudeBridgeModel } = require('../upstreamErrors.js');
 // modules/handlers/nonStreamHandler.js
@@ -452,7 +453,14 @@ class NonStreamHandler {
           break;
         }
       }
-      const toolCalls = (vcpToolUseForbidden || protocolHalt || !validUpstreamTurns) ? [] : (ownedCalls ?? ToolCallParser.parse(currentExecutionText));
+      const skipTools = vcpToolUseForbidden || protocolHalt || !validUpstreamTurns;
+      const boundary = !skipTools && !ownedCalls ? fieldBoundary.inspectFieldBoundaryTurn(currentExecutionText) : null;
+      if (boundary?.kind === 'invalid') {
+        protocolHalt = boundary.status;
+        completed = false;
+        break;
+      }
+      const toolCalls = skipTools ? [] : (ownedCalls ?? boundary?.calls ?? ToolCallParser.parse(currentExecutionText));
       const makeAssistantMessage = () => {
         if (!ownedCalls) return { role: 'assistant', content: currentAIContentForLoop };
         const { content, reasoning_content, reasoning_details } = nativeMessage;
@@ -792,8 +800,9 @@ class NonStreamHandler {
 
     throwIfAborted(abortController.signal);
     if (res.writableEnded || res.destroyed) return;
-    if (protocolHalt && !conversationHistoryForClient.includes(modelProtocolNotice)) {
-      conversationHistoryForClient.push(modelProtocolNotice);
+    if (protocolHalt) {
+      const notice = protocolHalt.code === fieldBoundary.STATUS ? fieldBoundary.NOTICE : modelProtocolNotice;
+      if (!conversationHistoryForClient.includes(notice)) conversationHistoryForClient.push(notice);
     }
     const loopEndedAtLimit = !protocolHalt && recursionDepth >= maxRecursion
       && !(abortController && abortController.signal.aborted);

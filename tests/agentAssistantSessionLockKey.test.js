@@ -12,6 +12,26 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const { randomUUID } = require('node:crypto');
+const { Readable } = require('node:stream');
+
+// 异步委托改走 SSE 后，夹具按请求口径分流：stream 请求把既有的 JSON 口径
+// (choices[0].message / vcp_status) 回放成 VCP SSE 流，同步会话仍返回 JSON 响应体。
+// 因此各用例的 complete()/resolve() 写法无需改动。
+function toVcpSse(value) {
+    const data = value?.data || {};
+    const content = typeof data.choices?.[0]?.message?.content === 'string'
+        ? data.choices[0].message.content : '';
+    const id = 'chatcmpl-fixture-1';
+    const lines = [];
+    if (content) {
+        lines.push({ id, model: 'offline-only', choices: [{ index: 0, delta: { content } }] });
+    }
+    if (data.vcp_status?.code) lines.push({ vcp_status: data.vcp_status });
+    else lines.push({ id, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+    const frames = lines.map(event => Buffer.from(`data: ${JSON.stringify(event)}\n\n`, 'utf8'));
+    frames.push(Buffer.from('data: [DONE]\n\n', 'utf8'));
+    return { ...value, data: Readable.from(frames) };
+}
 
 const entry = path.resolve(__dirname, '../Plugin/AgentAssistant/AgentAssistant.js');
 const localRequire = createRequire(entry);
@@ -46,10 +66,16 @@ function harness() {
     };
     const axios = {
         isAxiosError: () => false,
-        post: (url, payload) => {
+        post: (url, payload, config) => {
+            const streaming = Boolean(payload?.stream) || config?.responseType === 'stream';
             if (url.endsWith('/chat/completions')) {
                 return new Promise((resolve, reject) => {
-                    chats.push({ payload, resolve, reject });
+                    chats.push({
+                        payload,
+                        streaming,
+                        resolve: value => resolve(streaming ? toVcpSse(value) : value),
+                        reject
+                    });
                 });
             }
             if (url.includes('/plugin-callback/AgentAssistant/')) {
@@ -78,7 +104,7 @@ function harness() {
             if (name === 'dotenv') return { parse: () => ({}) };
             if (name === 'uuid') return { v4: randomUUID };
             if (name === '../../Plugin.js') return { getServiceModule: () => null };
-            if (name === './forgeLifecycle.js') return localRequire(name);
+            if (name === './forgeLifecycle.js' || name === './delegationStream.js') return localRequire(name);
             if (name === '../../modules/reasoningContentAdapter.js' ||
                 name === './flowlockProtocol.js' ||
                 name === '../../modules/vcpLoop/modelOutputGuard') return localRequire(name);

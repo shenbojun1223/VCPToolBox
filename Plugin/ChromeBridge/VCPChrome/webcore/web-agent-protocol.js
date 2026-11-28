@@ -206,18 +206,23 @@
         };
     }
 
+    function normalizeOptionalNumber(value) {
+        if (value === null || value === undefined) return null;
+        if (typeof value !== 'number' && typeof value !== 'string') return null;
+        if (typeof value === 'string' && !value.trim()) return null;
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : null;
+    }
+
     function normalizeTargetContext(context = {}) {
+        const source = context && typeof context === 'object' ? context : {};
         return {
-            adapter: context.adapter || null,
-            targetId: context.targetId ?? null,
-            appId: context.appId ?? null,
-            runtimeInstanceId: context.runtimeInstanceId ?? null,
-            documentGeneration: Number.isFinite(Number(context.documentGeneration))
-                ? Number(context.documentGeneration)
-                : null,
-            snapshotId: Number.isFinite(Number(context.snapshotId))
-                ? Number(context.snapshotId)
-                : null
+            adapter: source.adapter || null,
+            targetId: source.targetId ?? null,
+            appId: source.appId ?? null,
+            runtimeInstanceId: source.runtimeInstanceId ?? null,
+            documentGeneration: normalizeOptionalNumber(source.documentGeneration),
+            snapshotId: normalizeOptionalNumber(source.snapshotId)
         };
     }
 

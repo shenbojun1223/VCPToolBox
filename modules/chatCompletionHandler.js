@@ -589,6 +589,46 @@ function readDispatchedModel(options) {
   }
 }
 
+// AGY rejects literal NULs, including ones retained in old tool receipts after
+// reading UTF-16 as UTF-8. Escape only outbound message text; preserve history,
+// media and structured tool arguments, and leave other providers unchanged.
+function escapeAgyNulText(body) {
+  if (!body || typeof body.model !== 'string' || !body.model.startsWith('agy-') ||
+      !Array.isArray(body.messages)) return body;
+  const escape = text => typeof text === 'string' ? text.replace(/\u0000/g, '\\u0000') : text;
+  let changed = false;
+  const messages = body.messages.map(message => {
+    if (!message || typeof message !== 'object') return message;
+    let content = message.content;
+    if (typeof content === 'string') content = escape(content);
+    else if (Array.isArray(content)) {
+      let partsChanged = false;
+      const parts = content.map(part => {
+        if (part?.type !== 'text' || typeof part.text !== 'string') return part;
+        const text = escape(part.text);
+        if (text === part.text) return part;
+        partsChanged = true;
+        return { ...part, text };
+      });
+      if (partsChanged) content = parts;
+    }
+    if (content === message.content) return message;
+    changed = true;
+    return { ...message, content };
+  });
+  return changed ? { ...body, messages } : body;
+}
+
+function escapeAgyNulRequestOptions(options, debugMode = false) {
+  if (typeof options?.body !== 'string' || !options.body.includes('\\u0000')) return options;
+  let body;
+  try { body = JSON.parse(options.body); } catch { return options; }
+  const projected = escapeAgyNulText(body);
+  if (projected === body) return options;
+  if (debugMode) console.warn('[UpstreamCompatibility] Escaped NUL characters in outbound AGY message text.');
+  return { ...options, body: JSON.stringify(projected) };
+}
+
 // Timeline diagnostics are local-only and independent of request replay/interrupt IDs.
 function createTimelineTrace(req, res) {
   const id = req.headers['x-vcp-timeline-trace'];
@@ -644,9 +684,9 @@ async function fetchWithRetry(
     // Only the actual fetch is in the network-error catch. HTTP failures and
     // observational callbacks must never be reclassified as network failures.
     try {
-      const attemptOptions = isolateNativeToolRequestOptions(
+      const attemptOptions = escapeAgyNulRequestOptions(isolateNativeToolRequestOptions(
         applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode)
-      );
+      ), debugMode);
       attemptModel = readDispatchedModel(attemptOptions);
       traceAttempt = timelineTrace?.nextAttempt();
       timelineTrace?.emit('upstream_fetch_started', { attempt: traceAttempt });
@@ -1569,14 +1609,18 @@ class ChatCompletionHandler {
       });
 
       const willStreamResponse = isOriginalRequestStreaming;
-      const nativeToolBody = vcpToolUseForbidden ? originalBody : withNativeToolDebug(originalBody);
+      const nativeToolBody = vcpToolUseForbidden ? originalBody : withNativeToolDebug(originalBody, undefined, {
+        candidates: semanticModelFallbackCandidates,
+        allowlist: process.env.VCP_FC_MODEL_ALLOWLIST,
+        isIsolated: require('./nativeToolIsolation').matchesNativeToolIsolation
+      });
       const ownsNativeVcpTools = nativeToolBody !== originalBody;
       originalBody = nativeToolBody;
       const finalUpstreamBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
 
       let budgetTokenCount;
       try {
-        budgetTokenCount = finalContextStore.setLastFinalContext(isolateNativeToolsForUpstream(finalUpstreamBody), {
+        budgetTokenCount = finalContextStore.setLastFinalContext(escapeAgyNulText(isolateNativeToolsForUpstream(finalUpstreamBody)), {
           requestId: req.body.requestId || null,
           messageId: req.body.messageId || null,
           clientIp,
@@ -1610,7 +1654,7 @@ class ChatCompletionHandler {
 
 
       throwIfRequestAborted();
-      await writeDebugLog('LogOutputAfterProcessing', isolateNativeToolsForUpstream(finalUpstreamBody));
+      await writeDebugLog('LogOutputAfterProcessing', escapeAgyNulText(isolateNativeToolsForUpstream(finalUpstreamBody)));
 
       if (requestDiagnostic) requestDiagnostic.stage('preprocess_end');
 

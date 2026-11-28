@@ -337,6 +337,49 @@ function request(command, params = {}, options = {}) {
     assert(auditEvents.some(event => event.phase === 'success'));
     assert(auditEvents.some(event => event.phase === 'error'));
 
+    for (const emptyValue of [null, undefined, '', '   ', false, true, [], {}]) {
+        const normalized = protocol.normalizeTargetContext({
+            adapter: 'mock',
+            targetId: 'target-1',
+            runtimeInstanceId: 'runtime-1',
+            documentGeneration: emptyValue,
+            snapshotId: emptyValue
+        });
+        assert.strictEqual(normalized.documentGeneration, null);
+        assert.strictEqual(normalized.snapshotId, null);
+    }
+    const zeroContext = protocol.normalizeTargetContext({
+        documentGeneration: '0',
+        snapshotId: 0
+    });
+    assert.strictEqual(zeroContext.documentGeneration, 0);
+    assert.strictEqual(zeroContext.snapshotId, 0);
+
+    const legacyListTabs = await runtime.execute(runtimeCore.normalizeLegacyChromeCommand(
+        { command: 'list_tabs', strict: true },
+        {
+            adapter: 'mock',
+            targetId: 'target-1',
+            runtimeInstanceId: 'runtime-1',
+            documentGeneration: null,
+            snapshotId: null
+        }
+    ));
+    assert.strictEqual(legacyListTabs.status, 'success');
+
+    const legacyMismatch = await runtime.execute(runtimeCore.normalizeLegacyChromeCommand(
+        { command: 'list_tabs', strict: true, documentGeneration: 2 },
+        {
+            adapter: 'mock',
+            targetId: 'target-1',
+            runtimeInstanceId: 'runtime-1',
+            documentGeneration: null,
+            snapshotId: null
+        }
+    ));
+    assert.strictEqual(legacyMismatch.status, 'error');
+    assert.strictEqual(legacyMismatch.code, 'DOCUMENT_GENERATION_MISMATCH');
+
     console.log('Web Agent Runtime Core Mock Adapter 测试通过');
     console.log(JSON.stringify({
         protocolVersion: protocol.PROTOCOL_VERSION,

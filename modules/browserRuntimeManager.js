@@ -103,16 +103,138 @@ function normalizeCandidate(candidate) {
     return trimmed || null;
 }
 
-function getChromeCandidates() {
-    const candidates = [];
-    const configured = normalizeCandidate(process.env.VCP_BROWSER_EXECUTABLE_PATH);
-    if (configured) candidates.push(configured);
+function parseChromeVersion(versionText) {
+    const match = String(versionText || '').match(/(\d+(?:\.\d+)*)/);
+    if (!match) return [];
+    return match[1].split('.').map(part => Number.parseInt(part, 10) || 0);
+}
 
-    if (process.platform === 'win32') {
+function compareChromeVersionsDesc(left, right) {
+    const a = parseChromeVersion(left);
+    const b = parseChromeVersion(right);
+    const len = Math.max(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+        const diff = (b[i] || 0) - (a[i] || 0);
+        if (diff !== 0) return diff;
+    }
+    return String(right || '').localeCompare(String(left || ''));
+}
+
+function getChromeForTestingLayouts(platform = process.platform, arch = process.arch) {
+    if (platform === 'win32') {
+        const win64 = { prefix: 'win64-', relativeExe: path.join('chrome-win64', 'chrome.exe') };
+        const win32 = { prefix: 'win32-', relativeExe: path.join('chrome-win32', 'chrome.exe') };
+        return arch === 'ia32' ? [win32, win64] : [win64, win32];
+    }
+    if (platform === 'darwin') {
+        const arm = {
+            prefix: 'mac_arm-',
+            relativeExe: path.join(
+                'chrome-mac-arm64',
+                'Google Chrome for Testing.app',
+                'Contents',
+                'MacOS',
+                'Google Chrome for Testing'
+            )
+        };
+        const x64 = {
+            prefix: 'mac-',
+            relativeExe: path.join(
+                'chrome-mac-x64',
+                'Google Chrome for Testing.app',
+                'Contents',
+                'MacOS',
+                'Google Chrome for Testing'
+            )
+        };
+        return arch === 'arm64' ? [arm, x64] : [x64, arm];
+    }
+    return [
+        { prefix: 'linux-', relativeExe: path.join('chrome-linux64', 'chrome') }
+    ];
+}
+
+function getPuppeteerCacheDirs(options = {}) {
+    if (Array.isArray(options.cacheDirs)) {
+        return [...new Set(options.cacheDirs.map(normalizeCandidate).filter(Boolean))];
+    }
+
+    const env = options.env || process.env;
+    const platform = options.platform || process.platform;
+    const homeDir = options.homeDir !== undefined
+        ? options.homeDir
+        : (env.USERPROFILE || env.HOME || os.homedir());
+    const projectRoot = options.projectRoot !== undefined ? options.projectRoot : PROJECT_ROOT;
+    const dirs = [];
+
+    if (env.PUPPETEER_CACHE_DIR) {
+        dirs.push(env.PUPPETEER_CACHE_DIR);
+    }
+    if (homeDir) {
+        dirs.push(path.join(homeDir, '.cache', 'puppeteer'));
+    }
+    if (platform === 'win32' && env.LOCALAPPDATA) {
+        dirs.push(path.join(env.LOCALAPPDATA, 'puppeteer'));
+    }
+    if (projectRoot) {
+        dirs.push(path.join(projectRoot, '.cache', 'puppeteer'));
+    }
+
+    return [...new Set(dirs.map(normalizeCandidate).filter(Boolean))];
+}
+
+function getChromeForTestingCandidates(options = {}) {
+    const platform = options.platform || process.platform;
+    const arch = options.arch || process.arch;
+    const layouts = getChromeForTestingLayouts(platform, arch);
+    const cacheDirs = getPuppeteerCacheDirs(options);
+    const entries = [];
+
+    for (const cacheDir of cacheDirs) {
+        // 只扫描完整版 Chrome for Testing（chrome/），跳过不支持 MV3 扩展的 chrome-headless-shell/
+        const chromeCacheDir = path.join(cacheDir, 'chrome');
+        let dirEntries;
+        try {
+            dirEntries = fs.readdirSync(chromeCacheDir, { withFileTypes: true });
+        } catch {
+            continue;
+        }
+
+        for (const entry of dirEntries) {
+            if (!entry.isDirectory()) continue;
+            for (let layoutIndex = 0; layoutIndex < layouts.length; layoutIndex++) {
+                const layout = layouts[layoutIndex];
+                if (!entry.name.startsWith(layout.prefix)) continue;
+                const version = entry.name.slice(layout.prefix.length);
+                const candidatePath = path.join(chromeCacheDir, entry.name, layout.relativeExe);
+                entries.push({
+                    candidatePath,
+                    version,
+                    layoutPriority: layoutIndex
+                });
+            }
+        }
+    }
+
+    entries.sort((left, right) => {
+        const versionCmp = compareChromeVersionsDesc(left.version, right.version);
+        if (versionCmp !== 0) return versionCmp;
+        return left.layoutPriority - right.layoutPriority;
+    });
+
+    return [...new Set(entries.map(item => normalizeCandidate(item.candidatePath)).filter(Boolean))];
+}
+
+function getSystemChromeCandidates(options = {}) {
+    const env = options.env || process.env;
+    const platform = options.platform || process.platform;
+    const candidates = [];
+
+    if (platform === 'win32') {
         const roots = [
-            process.env.PROGRAMFILES,
-            process.env['PROGRAMFILES(X86)'],
-            process.env.LOCALAPPDATA
+            env.PROGRAMFILES,
+            env['PROGRAMFILES(X86)'],
+            env.LOCALAPPDATA
         ].filter(Boolean);
 
         for (const root of roots) {
@@ -120,7 +242,7 @@ function getChromeCandidates() {
             candidates.push(path.join(root, 'Chromium', 'Application', 'chrome.exe'));
             candidates.push(path.join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
         }
-    } else if (process.platform === 'darwin') {
+    } else if (platform === 'darwin') {
         candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
         candidates.push('/Applications/Chromium.app/Contents/MacOS/Chromium');
         candidates.push('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge');
@@ -135,8 +257,32 @@ function getChromeCandidates() {
     return [...new Set(candidates.map(normalizeCandidate).filter(Boolean))];
 }
 
-function findChromeExecutable() {
-    for (const candidate of getChromeCandidates()) {
+function getChromeCandidates(options = {}) {
+    const env = options.env || process.env;
+    const preferChromeForTesting = options.preferChromeForTesting === true;
+    const candidates = [];
+    const configured = normalizeCandidate(
+        options.executablePath !== undefined ? options.executablePath : env.VCP_BROWSER_EXECUTABLE_PATH
+    );
+    if (configured) candidates.push(configured);
+
+    const cftCandidates = getChromeForTestingCandidates(options);
+    const systemCandidates = getSystemChromeCandidates(options);
+
+    // 托管模式需要加载 unpacked VCPChrome 扩展时，正式版 Chrome 137+ 会静默忽略
+    // --load-extension 或标记 unsupportedDeveloperExtension 禁用；优先选择本机
+    // Puppeteer 缓存中的 Chrome for Testing（原生支持开发扩展加载），再回退系统浏览器。
+    if (preferChromeForTesting) {
+        candidates.push(...cftCandidates, ...systemCandidates);
+    } else {
+        candidates.push(...systemCandidates, ...cftCandidates);
+    }
+
+    return [...new Set(candidates.map(normalizeCandidate).filter(Boolean))];
+}
+
+function findChromeExecutable(options = {}) {
+    for (const candidate of getChromeCandidates(options)) {
         try {
             fs.accessSync(candidate, fs.constants.X_OK);
             return candidate;
@@ -415,7 +561,9 @@ function buildChromeArgs(config) {
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
         // 禁用 Chrome 本地端侧 AI 模型与优化指导下载；合并到同一个特性开关，避免覆盖原有设置。
-        '--disable-features=Translate,MediaRouter,SessionRestore,InfiniteSessionRestore,OptimizationGuideModelDownloading,OptimizationHints,OptimizationGuideOnDeviceModel',
+        // Chrome 137+ 默认启用 DisableLoadExtensionCommandLineSwitch，会静默忽略 --load-extension；
+        // 必须在该特性列表中显式关闭，否则托管扩展不会被加载，扩展也无法与主服务握手。
+        '--disable-features=Translate,MediaRouter,SessionRestore,InfiniteSessionRestore,OptimizationGuideModelDownloading,OptimizationHints,OptimizationGuideOnDeviceModel,DisableLoadExtensionCommandLineSwitch',
         '--disable-component-update',
         `--window-size=${config.windowWidth},${config.windowHeight}`
     ];
@@ -523,7 +671,9 @@ async function ensureManagedBrowser(options = {}) {
 
     launchPromise = (async () => {
         lastError = null;
-        const executablePath = config.executablePath || findChromeExecutable();
+        const executablePath = config.executablePath || findChromeExecutable({
+            preferChromeForTesting: config.loadExtension === true
+        });
         if (!executablePath) {
             throw new Error('未找到 Chrome/Chromium/Edge 可执行文件，请设置 VCP_BROWSER_EXECUTABLE_PATH');
         }
@@ -887,7 +1037,7 @@ function registerShutdownHooks() {
             try {
                 expectedCloseReasons.set(chromeProcess, 'server_shutdown');
                 chromeProcess.kill('SIGTERM');
-            } catch (_) {
+            } catch {
                 // ignore
             }
         }
@@ -914,5 +1064,7 @@ module.exports = {
     getManagedBrowserDebugTargets,
     getManagedToken,
     validateManagedToken,
-    findChromeExecutable
+    findChromeExecutable,
+    getChromeCandidates,
+    getChromeForTestingCandidates
 };

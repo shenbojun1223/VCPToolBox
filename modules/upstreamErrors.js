@@ -11,9 +11,11 @@ const BRIDGE_CODES = new Set(['bridge_unclean', 'cleanup_unknown', 'cleanup_fail
   'timeout', 'stop_failure', 'auth_error_upstream', 'permission_error_upstream',
   'limit_error_upstream', 'runner_protocol', 'output_limit', 'event_limit',
   'terminal_overflow', 'echo_not_reply']);
+// A NewAPI admission error, not a ClaudeBridge execution or cleanup failure.
+const CPU_OVERLOAD = 'system_cpu_overloaded';
 const CODES = new Set(['sensitive_words_detected', 'invalid_api_key', 'rate_limit_exceeded',
   'unknown', 'network_error', 'upstream_timeout', 'stream_error', 'aborted', 'internal_error',
-  ...BRIDGE_CODES]);
+  CPU_OVERLOAD, ...BRIDGE_CODES]);
 const REMOTE_CODES = new Set(['sensitive_words_detected', 'invalid_api_key', 'rate_limit_exceeded', ...BRIDGE_CODES]);
 const isBridgeFailure = error => BRIDGE_CODES.has(error?.code);
 const isClaudeBridgeModel = model => typeof model === 'string'
@@ -101,7 +103,7 @@ function readErrorBody(body, { signal, maxBytes = ERROR_BODY_MAX_BYTES, timeoutM
 
 async function responseError(response, fields = {}, readOptions = {}) {
   let requestId = null;
-  for (const name of ['x-request-id', 'request-id']) {
+  for (const name of ['x-request-id', 'request-id', 'x-oneapi-request-id']) {
     try { requestId = safeRequestId(response.headers?.get(name)); } catch (_) { /* no headers exported */ }
     if (requestId) break;
   }
@@ -111,9 +113,12 @@ async function responseError(response, fields = {}, readOptions = {}) {
     try {
       const parsed = JSON.parse(text);
       const value = parsed?.error?.code ?? parsed?.code;
-      code = REMOTE_CODES.has(value)
-        && (!GENERIC_BRIDGE_CODES.has(value) || parsed?.error?.type === 'bridge_error')
-        ? value : 'unknown';
+      if (response.status === 503 && parsed?.error?.type === 'new_api_error' && parsed.error.code === CPU_OVERLOAD) {
+        code = CPU_OVERLOAD;
+      } else if (REMOTE_CODES.has(value)
+          && (!GENERIC_BRIDGE_CODES.has(value) || parsed?.error?.type === 'bridge_error')) {
+        code = value;
+      }
       requestId ||= safeRequestId(parsed?.request_id) || safeRequestId(parsed?.error?.request_id);
     } catch (_) { /* Never retain the raw body, parser message or stack. */ }
   }
@@ -143,7 +148,9 @@ function sendFailure(res, error, streaming, signal) {
   terminated.add(res);
   const fields = safeErrorFields(error);
   const streamBodyIdle = streaming && fields.code === 'upstream_timeout' && error?.streamBodyIdle === true;
-  const message = `[UPSTREAM_ERROR] 上游请求失败（${fields.status ?? '连接错误'} / ${fields.code}），本次处理已停止。`;
+  const message = `[UPSTREAM_ERROR] 上游请求失败（${fields.status ?? '连接错误'} / ${fields.code}），本次处理已停止。`
+    + (fields.code === CPU_OVERLOAD && fields.status === 503 ? '网关报告 CPU 过载。' : '')
+    + (fields.requestId && /^\d{14}[A-Za-z0-9]{8,82}$/.test(fields.requestId) ? ` 请求编号：${fields.requestId}` : '');
   try {
     if (streaming) {
       if (!res.headersSent) {

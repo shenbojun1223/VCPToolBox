@@ -1,3 +1,4 @@
+const fieldBoundary = require('../vcpLoop/fieldBoundaryDispatch');
 const { UpstreamError, assertResponseOk, throwIfAborted, isClaudeBridgeModel } = require('../upstreamErrors.js');
 // modules/handlers/streamHandler.js
 const { StringDecoder } = require('string_decoder');
@@ -74,12 +75,19 @@ class StreamHandler {
     } = this.context;
 
     const shouldShowVCP = SHOW_VCP_OUTPUT || this.context.forceShowVCP;
-    const reasoningToContentEnabled = shouldConvertReasoningForModel(
+    const delegationActivity = req?.headers?.['x-vcp-delegation-activity'] === '1';
+    const reasoningToContentEnabled = !delegationActivity && shouldConvertReasoningForModel(
       originalBody.model,
       reasoningToContentGloballyEnabled,
       reasoningToContentModels
     );
     const reasoningTag = normalizeReasoningTag(reasoningToContentTag);
+    let activitySeq = 0;
+    const emitToolActivity = kind => {
+      if (!delegationActivity || res.writableEnded || res.destroyed || abortController?.signal.aborted) return;
+      const activity = { kind, seq: ++activitySeq };
+      res.write(`data: ${JSON.stringify({ object: 'vcp.delegation.activity', activity })}\n\n`);
+    };
     const id = originalBody.requestId || originalBody.messageId;
 
     const waitForHandoff = async () => {
@@ -575,6 +583,7 @@ class StreamHandler {
           if (!ToolCallParser.endsWithCompleteToolRequest?.(message.content)) return false;
           const safe = inspectModelOutput(message.content);
           if (safe.halt || !ToolCallParser.endsWithCompleteToolRequest?.(safe.executionText)) return false;
+          if (fieldBoundary.inspectFieldBoundaryTurn(safe.executionText).kind !== 'legacy') return false;
           // Text owns this incomplete upstream turn now. Never forward or dispatch the orphan fragments.
           nativeToolFrames.length = 0;
           nativeToolBytes = 0;
@@ -780,7 +789,9 @@ class StreamHandler {
       let data = await readAIResponseStream(aiResponse, isInitialCall);
       const recoverBody = value => value.malformedFunctionCall && !value.halt && !value.streamAborted &&
         !value.hasPayloadError && !value.sawNativeToolCall && !value.ownedNativeTurn && !value.invalidOwnedNativeTurn && !vcpToolUseForbidden && !abortController.signal.aborted &&
-        !res.destroyed && !res.writableEnded && ToolCallParser.parse(value.executionText).length > 0;
+        !res.destroyed && !res.writableEnded &&
+        fieldBoundary.inspectFieldBoundaryTurn(value.executionText).kind === 'legacy' &&
+        ToolCallParser.parse(value.executionText).length > 0;
       if (recoverBody(data)) return {...data, completed:true, malformedFunctionCall:false, finishReason:'stop'};
       if (!data.malformedFunctionCall || data.halt) return data;
       if (abortController.signal.aborted || data.streamAborted || res.writableEnded || res.destroyed) return data;
@@ -879,9 +890,14 @@ class StreamHandler {
         currentMessagesForLoop.push({ role: 'system', content: rollInjection.content });
       }
 
-      const toolCalls = vcpToolUseForbidden || protocolHalt || !validUpstreamTurns || lastTurnSawNativeToolCall || lastAIResponseData.invalidOwnedNativeTurn
-        ? []
-        : nativeTurn?.normalized ?? ToolCallParser.parse(currentExecutionText);
+      const skipTools = vcpToolUseForbidden || protocolHalt || !validUpstreamTurns || lastTurnSawNativeToolCall || lastAIResponseData.invalidOwnedNativeTurn;
+      const boundary = !skipTools && !nativeTurn ? fieldBoundary.inspectFieldBoundaryTurn(currentExecutionText) : null;
+      if (boundary?.kind === 'invalid') {
+        protocolHalt = boundary.status;
+        completed = false;
+        break;
+      }
+      const toolCalls = skipTools ? [] : nativeTurn?.normalized ?? boundary?.calls ?? ToolCallParser.parse(currentExecutionText);
       if (lastAIResponseData.invalidOwnedNativeTurn && !res.writableEnded && !res.destroyed) {
         res.write(`data: ${JSON.stringify({
           object: 'chat.completion.chunk', model: originalBody.model, vcp_incomplete: true,
@@ -946,6 +962,7 @@ class StreamHandler {
       };
 
       // 执行 Archery 调用
+      if (archeryCalls.length) emitToolActivity('tool_start');
       const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
         try {
           const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop);
@@ -976,6 +993,7 @@ class StreamHandler {
       const archeryGroups = archeryReceiptGroups.filter(Boolean);
       const archeryErrorContents = archeryGroups.flatMap(group => group.parts);
 
+      if (archeryCalls.length) emitToolActivity('tool_result');
       // 处理纯 Archery 的错误或用户审核留言；成功留言不改变工具成功状态。
       if (normalCalls.length === 0 && archeryErrorContents.length > 0) {
         if (nativeTurn) {
@@ -1076,7 +1094,9 @@ class StreamHandler {
 
       touchRequestActivity?.();
       // 执行普通调用
+      emitToolActivity('tool_start');
       const toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForLoop);
+      emitToolActivity('tool_result');
       for (let i = 0; i < normalCalls.length; i++) {
         // 结构化判错：success=false 或 raw 明确报错都算失败，不靠工具回执文本猜成败。
         const recordedResult = toolResults[i];
@@ -1295,7 +1315,7 @@ class StreamHandler {
         id: `chatcmpl-VCP-protocol-halt-${Date.now()}`,
         object: 'chat.completion.chunk',
         model: originalBody.model,
-        choices: [{ index: 0, delta: { content: modelProtocolNotice }, finish_reason: 'stop' }],
+        choices: [{ index: 0, delta: { content: protocolHalt.code === fieldBoundary.STATUS ? fieldBoundary.NOTICE : modelProtocolNotice }, finish_reason: 'stop' }],
         vcp_status: protocolHalt
       })}\n\n`);
       res.write('data: [DONE]\n\n', () => res.end());

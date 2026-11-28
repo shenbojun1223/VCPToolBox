@@ -2,9 +2,10 @@
 const { tavily } = require('@tavily/core'); // Using the official Node.js client
 const stdin = require('process').stdin;
 
-const DIRECT_MAX_RESULTS = 3;
-const DIRECT_MAX_SUBQUERIES = 1;
+const DIRECT_MAX_RESULTS = 5;
+const DIRECT_MAX_SUBQUERIES = 3;
 const MAX_SNIPPET_CHARS = 1200;
+const MAX_RAW_CONTENT_CHARS = 6000;
 const MAX_OUTPUT_CHARS = 10000;
 
 function truncateText(value, maxChars, label = '内容') {
@@ -16,7 +17,7 @@ function truncateText(value, maxChars, label = '内容') {
 /**
  * 将 Tavily 搜索结果格式化为 Markdown
  */
-function formatTavilyResults(response) {
+function formatTavilyResults(response, { includeRaw = false } = {}) {
     let md = '';
     if (response.answer) {
         md += `### 直接回答\n${truncateText(response.answer, 1500, '直接回答')}\n\n`;
@@ -32,6 +33,9 @@ function formatTavilyResults(response) {
             md += `${index + 1}. **[${item.title}](${item.url})**\n`;
             if (item.content) {
                 md += `   ${truncateText(item.content, MAX_SNIPPET_CHARS, '单条搜索摘要')}\n\n`;
+            }
+            if (includeRaw && item.raw_content) {
+                md += `   <details><summary>网页原文摘录</summary>\n\n${truncateText(item.raw_content, MAX_RAW_CONTENT_CHARS, '网页原文')}\n\n   </details>\n\n`;
             }
         });
     } else {
@@ -60,7 +64,6 @@ async function main() {
             const data = JSON.parse(inputData);
 
             const query = data.query;
-            const directTavily = data.direct_tavily === true || data.direct_tavily === 'true';
             const allowRawContent = data.allow_raw_content === true || data.allow_raw_content === 'true';
             const topic = data.topic || 'general';
             const searchDepth = data.search_depth || 'basic';
@@ -70,10 +73,6 @@ async function main() {
             const startDate = data.start_date;
             const endDate = data.end_date;
             const time_range = data.time_range;
-
-            if (!directTavily) {
-                throw new Error("TavilySearch 是受限直连工具。普通联网检索请使用 VSearch；确需直连时必须显式传 direct_tavily=true。");
-            }
 
             if (!query) {
                 throw new Error("Missing required argument: query");
@@ -115,13 +114,10 @@ async function main() {
                 include_image_descriptions: true,
             };
 
-            if (includeRawContent === "text" || includeRawContent === "markdown") {
-                if (!allowRawContent) {
-                    throw new Error("直连原文抓取默认关闭。确有必要时需同时传 allow_raw_content=true，并将 max_results 设为 1。");
-                }
-                if (maxResults !== 1) {
-                    throw new Error("启用 include_raw_content 时 max_results 必须为 1。");
-                }
+            const enableRawContent = allowRawContent && (includeRawContent === "text" || includeRawContent === "markdown");
+            if (enableRawContent) {
+                maxResults = 1;
+                searchOptions.max_results = 1;
                 searchOptions.include_raw_content = includeRawContent;
             }
 
@@ -184,7 +180,7 @@ async function main() {
                 throw new Error("No valid search query after splitting by '|'");
             }
             if (subQueries.length > DIRECT_MAX_SUBQUERIES) {
-                throw new Error("TavilySearch 直连仅允许单一查询；多关键词并发检索请使用 VSearch。");
+                throw new Error(`TavilySearch 直连单次最多支持 ${DIRECT_MAX_SUBQUERIES} 个并发子查询；更多分支检索请使用 VSearch。`);
             }
 
             if (subQueries.length > 1) {
@@ -205,7 +201,7 @@ async function main() {
                         hasAnySuccess = true;
                         const { subQuery, response } = result.value;
                         markdownResult += `## 🔍 查询: ${subQuery}\n\n`;
-                        markdownResult += formatTavilyResults(response);
+                        markdownResult += formatTavilyResults(response, { includeRaw: enableRawContent });
                         markdownResult += '\n\n---\n\n';
                     } else {
                         failedResults.push({ subQuery: subQueries[index], error: result.reason?.message || '未知错误' });
@@ -225,12 +221,12 @@ async function main() {
                     throw new Error(`All searches failed. First error: ${failedResults[0].error}`);
                 }
 
-                output = { status: "success", result: markdownResult };
+                output = { status: "success", result: truncateText(markdownResult, MAX_OUTPUT_CHARS, 'TavilySearch 并发输出') };
 
             } else {
                 // 单个查询 => 原有流程
                 const response = await tvly.search(query, searchOptions);
-                output = { status: "success", result: formatTavilyResults(response) };
+                output = { status: "success", result: formatTavilyResults(response, { includeRaw: enableRawContent }) };
             }
 
         } catch (e) {

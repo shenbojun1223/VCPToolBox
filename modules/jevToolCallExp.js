@@ -52,7 +52,10 @@ const FALLBACK_DAILY_INTENT_RULES = [
     { toolKey: 'calculator', re: /(?<!预|云|边缘|超|并行|分布式)(?:科学计算|计算表达式|计算一下|算一下|计算|求解)/i },
     { toolKey: 'light_memo', re: /\[音乐检索\]|音乐检索|回忆|记忆|知识库|(?:检索|搜索).*(?:日记|记忆)/i },
     { toolKey: 'music_controller', re: /播放|点歌|放一首|听歌/i },
-    { toolKey: 'flowlock_handoff', re: /交班|延时接力|重启后继续|定时唤醒/i }
+    { toolKey: 'flowlock_handoff', re: /交班|延时接力|重启后继续|定时唤醒/i },
+    // 与 flowlock_handoff 严格互斥：只认带明确宾语的重启动作，
+    // 绝不吃下「重启后继续」——那句话属于交班，不属于重启本身。
+    { toolKey: 'restart_main', re: /重启\s*(?:后端|服务|vcp|main)|延时重启/i }
 ];
 
 // 第三方插件裁决的官方短协议。可在 JevToolCallDecision.txt 中用
@@ -982,6 +985,49 @@ class JevToolCallExp {
                 throw new Error('交班需要在【】中写明醒来后要核验什么、继续做什么。');
             }
             args.flowlock_prompt = main;
+            return args;
+        }
+
+        if (toolKey === 'restart_main') {
+            // 重启 vcp-main 不能在承载本轮 SSE 的请求链内发生，因此这里只负责
+            // 「注册一个进程外的一次性计划任务」，即 restart-main.cjs 的 --arm 模式。
+            // 真正的停机、闸门与验收都在该计划任务里跑，与本轮对话完全解耦。
+            const delayRe = /(\d+(?:\.\d+)?)\s*(小时|分钟|分|秒)/;
+            const delayConstraint = constraints.find(value => delayRe.test(value));
+            if (!delayConstraint) {
+                throw new Error('重启后端需要在 [] 中提供延时，例如 [5分钟后] 或 [300秒]。');
+            }
+            const matched = delayConstraint.match(delayRe);
+            const multiplier = matched[2] === '小时' ? 3600 : (matched[2] === '秒' ? 1 : 60);
+            const seconds = Math.round(Number(matched[1]) * multiplier);
+            // 下限 60 秒与脚本 DELAY_OUT_OF_RANGE 闸门保持一致：延时太短，
+            // Agent 来不及收口本轮对话，重启就会打断自己的 SSE 流。
+            if (!Number.isFinite(seconds) || seconds < 60 || seconds > 86400) {
+                throw new Error('重启延时需在 60 至 86400 秒之间，收到 ' + delayConstraint + '。');
+            }
+
+            // scriptPath 来自本地可信配置，但仍做形状校验，避免配置笔误把
+            // 任意字符串拼进命令行。
+            const scriptRel = String(tool.scriptPath || 'scripts/restart-main.cjs');
+            if (!/^[A-Za-z0-9_\-./]+\.cjs$/.test(scriptRel)) {
+                throw new Error('restart_main 的 scriptPath 配置非法。');
+            }
+            const scriptAbs = path.join(__dirname, '..', scriptRel);
+
+            // reason 是用户自由文本，会被拼进 PowerShell 命令行再落盘为临时 .ps1。
+            // 这里按字符白名单清洗而非转义：引号、反引号、$ ; | & < > % \ 换行等
+            // 一律直接剔除，使其无法改变命令结构。
+            const rawReason = main || '';
+            const safeReason = rawReason
+                .replace(/[^\u4e00-\u9fa5A-Za-z0-9 ，。、：；（）()_.+-]/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 80);
+            const reason = safeReason || 'JEV 发起的延时重启';
+
+            args.command = 'node "' + scriptAbs + '" --arm'
+                + ' --delay ' + seconds
+                + ' --reason "' + reason + '"';
             return args;
         }
 

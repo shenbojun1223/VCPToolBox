@@ -1,9 +1,43 @@
-__pycache__/
-*.pyc
+# Private deployment configuration: never commit populated credentials.
 config.env
+config.env.*
+!config.env.example
+.env
+.env.*
+!.env.example
+
+# Python runtime artifacts.
+__pycache__/
+*.py[cod]
+
+# Local diagnostics, locks and backups.
+probe_raw*.json
 *.log
-guanlan.lock
+*.lock
+*.tmp
+*.bak
+*.bak_*
+*.zip
+
+# Generated market data and paper evidence.
+market_data/
+paper_snapshots/
+harvest_state.json
+
+# Live ledgers are private runtime state.
+# Ignore rules do NOT untrack files already present in Git.
 account.json
 positions.json
 trades.json
 watchlist.json
+judgments.jsonl
+results.jsonl
+trades_annotations.json
+paper_account.json
+paper_positions.json
+paper_trades.jsonl
+risk_state.json
+
+# Publish synthetic examples under distinct *.example names.
+# Local development only: regression suite is not published (2026-10-23)
+tests/

@@ -29,7 +29,12 @@ let REASONING_TO_CONTENT_MODELS;
 
 // --- Task Delegation Config Variables ---
 let DELEGATION_MAX_ROUNDS;
-let DELEGATION_TIMEOUT;
+let DELEGATION_TIMEOUT, DELEGATION_IDLE_TIMEOUT;
+const { readDelegationRound } = require('./delegationStream.js');
+function durationMs(value, fallback) {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 && n <= 2147483647 ? n : fallback;
+}
 let DELEGATION_SYSTEM_PROMPT;
 let DELEGATION_HEARTBEAT_PROMPT;
 
@@ -127,7 +132,8 @@ function migrateEnvToJson() {
             contextTtlHours: parseInt(envConfig.AGENT_ASSISTANT_CONTEXT_TTL_HOURS || '24', 10),
             globalSystemPrompt: fixEscaped(envConfig.AGENT_ALL_SYSTEM_PROMPT || ''),
             delegationMaxRounds: parseInt(envConfig.DELEGATION_MAX_ROUNDS || '15', 10),
-            delegationTimeout: parseInt(envConfig.DELEGATION_TIMEOUT || '300000', 10),
+            delegationTimeout: durationMs(envConfig.DELEGATION_TIMEOUT, 3600000),
+            delegationIdleTimeout: durationMs(envConfig.DELEGATION_IDLE_TIMEOUT, 900000),
             delegationSystemPrompt: fixEscaped(envConfig.DELEGATION_SYSTEM_PROMPT || ''),
             delegationHeartbeatPrompt: fixEscaped(envConfig.DELEGATION_HEARTBEAT_PROMPT || ''),
             agents: []
@@ -185,7 +191,8 @@ function loadAgentsFromLocalConfig() {
     MAX_HISTORY_ROUNDS = parseInt(config.maxHistoryRounds || '7', 10);
     CONTEXT_TTL_HOURS = parseInt(config.contextTtlHours || '24', 10);
     DELEGATION_MAX_ROUNDS = parseInt(config.delegationMaxRounds || '15', 10);
-    DELEGATION_TIMEOUT = parseInt(config.delegationTimeout || '300000', 10);
+    DELEGATION_TIMEOUT = durationMs(config.delegationTimeout, 3600000);
+    DELEGATION_IDLE_TIMEOUT = durationMs(config.delegationIdleTimeout, 900000);
     DELEGATION_SYSTEM_PROMPT = config.delegationSystemPrompt || "[异步委托模式]\n你当前正在接受来自 {{SenderName}} 的一项异步委托任务。请专注于完成以下委托内容，按照任务要求认真执行。你可以自由使用你所拥有的所有工具来完成任务。\n\n[Flowlock 心流锁协议]\n开始自主心跳必须输出 `[[Flowlock::Start]]`；未启动心流锁时，其他继续类 Flowlock 指令不会启动后续心跳。\n任务彻底完成时输出 `[[Flowlock::Complete]]` 和完成报告；确认完全无法完成时输出 `[[Flowlock::Fail]]` 和失败原因；需要主动退出但不宣告完成或失败时输出 `[[Flowlock::Stop]]`。\n默认在回复结束 2 秒后触发下一轮。可输出 `[[Flowlock::NextHeartbeat::秒数]]` 调整下一次心跳时间，例如 `[[Flowlock::NextHeartbeat::180]]`。\n可输出 `[[Flowlock::NextPrompt]]下一轮要使用的提示词[[/Flowlock::NextPrompt]]` 自定义下一轮提示词。NextPrompt 与 NextHeartbeat 可以在同一回复中组合使用。\n若同一回复包含多个控制标记，优先级始终为 Complete > Fail > Stop > Start/Continue；终止标记生效时忽略心跳时间和下一轮提示词。\n旧标记 `[[TaskComplete]]`、`[[TaskFailed]]`、`[[NextHeartbeat::秒数]]` 仍兼容，但新任务应优先使用 Flowlock 协议。\n\n委托任务内容:\n{{TaskPrompt}}";
     DELEGATION_HEARTBEAT_PROMPT = config.delegationHeartbeatPrompt || "[系统提示:]心流锁仍在运行，请继续执行委托任务。默认 2 秒后再次唤醒；你可以组合使用 [[Flowlock::NextHeartbeat::秒数]] 和 [[Flowlock::NextPrompt]]...[[/Flowlock::NextPrompt]]。完成时输出 [[Flowlock::Complete]]，无法完成时输出 [[Flowlock::Fail]]，仅需退出自主心跳时输出 [[Flowlock::Stop]]。";
 
@@ -557,6 +564,10 @@ function createDelegationSnapshot(state) {
         endTime: state.endTime || null,
         elapsedMs: (state.endTime || now) - state.startTime,
         taskPromptPreview: state.taskPromptPreview,
+        deadline: state.deadline,
+        idleTimeoutMs: state.idleTimeoutMs,
+        lastActivityAt: state.lastActivityAt || null,
+        lastActivityType: state.lastActivityType || null,
         lastResponsePreview: state.lastResponsePreview || '',
         lastHeartbeatDelaySeconds: state.lastHeartbeatDelaySeconds || 0,
         flowlockActive: !!state.flowlockActive,
@@ -607,6 +618,7 @@ function cancelDelegation(delegationId, reason = '用户从管理面板请求取
     state.updatedAt = Date.now();
     activeDelegations.set(delegationId, state);
     void ForgeLifecycle.advance(state.forgeTracking, 'cancelling').catch(() => {});
+    state.cancelRound?.();
     return { success: true, message: `已请求取消委托任务 ${delegationId}。任务会在当前等待/请求结束后尽快退出。`, task: createDelegationSnapshot(state) };
 }
 
@@ -694,18 +706,19 @@ async function processToolCall(args) {
     if (query_delegation) {
         if (activeDelegations.has(query_delegation)) {
             const state = activeDelegations.get(query_delegation);
-            return createTextResult(`委托任务 (ID: ${query_delegation}) 仍在进行中。当前状态: ${state.status}。被委托 Agent: ${state.agentName}。已执行轮数: ${state.currentRound}/${DELEGATION_MAX_ROUNDS}。已运行时长: ${Math.round((Date.now() - state.startTime) / 1000)}s。\n\n原始任务预览:\n${state.taskPromptPreview || '[无]'}\n\n最近回复预览:\n${state.lastResponsePreview || '[尚未产生回复]'}`);
+            const last = state.lastActivityAt ? `${state.lastActivityType} @ ${new Date(state.lastActivityAt).toISOString()}` : '未观察到';
+            return createTextResult(`委托 ${query_delegation}：${state.status}；Agent ${state.agentName}；已结束的续跑轮数 ${state.currentRound}；最后有效活动 ${last}。总截止 ${new Date(state.deadline).toISOString()}。最近完整回复：${state.lastResponsePreview || '[无]'}。`);
         } else {
             // Check if the result file already exists signaling completion
             try {
-                // Check long-term persistence MD file first
-                const agentNameMatch = query_delegation.match(/^aa-delegation-\d+-([a-f0-9]+)$/); // Best effort, although we don't know agent name exactly from ID alone. Wait, we can regex it from the file names if we list dir, but better just check JSON first.
+                if (!/^aa-delegation-\d+-[a-f0-9]+$/.test(query_delegation)) throw new Error('Invalid delegation ID');
                 const jsonFilePath = path.join(__dirname, '..', '..', 'VCPAsyncResults', `AgentAssistant-${query_delegation}.json`);
 
                 let completionMsg = "";
 
                 if (fs.existsSync(jsonFilePath)) {
-                    completionMsg = `委托任务 (ID: ${query_delegation}) 已在此前处理完毕！相关的完成报告已经被保存到系统中。\n这个结果会在您的所有上下文中动态生效，您可以直接认为该任务已经完成。`;
+                    const saved = JSON.parse(fs.readFileSync(jsonFilePath, 'utf8'));
+                    completionMsg = `委托 ${query_delegation} 已结束；记录状态：${saved.status || '未知'}。\n${saved.message || ''}`;
                 }
 
                 // Also check if we have the MD file
@@ -715,7 +728,7 @@ async function processToolCall(args) {
                     const matchedFile = files.find(f => f.includes(query_delegation) && f.endsWith('.md'));
                     if (matchedFile) {
                         const mdContent = fs.readFileSync(path.join(docsDir, matchedFile), 'utf-8');
-                        completionMsg = `委托任务 (ID: ${query_delegation}) 已经完成！\n\n文件已永久归档至: \`file/document/AgentTask/${matchedFile}\`\n\n**文档内容速览:**\n\n${mdContent}`;
+                        completionMsg = `委托 ${query_delegation} 已归档，终态以报告为准：file/document/AgentTask/${matchedFile}\n\n${mdContent}`;
                     }
                 }
 
@@ -809,6 +822,8 @@ async function processToolCall(args) {
             senderName: delegationSenderName,
             currentRound: 0,
             startTime: Date.now(),
+            deadline: Date.now() + DELEGATION_TIMEOUT,
+            idleTimeoutMs: DELEGATION_IDLE_TIMEOUT,
             updatedAt: Date.now(),
             taskPromptPreview: truncateText(promptTextForStorage),
             lastResponsePreview: '',
@@ -1018,8 +1033,8 @@ async function executeDelegation(delegationId, agentConfig, taskPromptContent, t
         if (DEBUG_MODE) console.error(`[AgentAssistant Delegation] Wait for lock: ${lockKey}`);
         await sleepWithDelegationCancel(delegationId, 2000);
         const state = activeDelegations.get(delegationId);
-        if (Date.now() - state.startTime > DELEGATION_TIMEOUT) {
-            throw new Error("Acquiring session lock timed out");
+        if (Date.now() >= state.deadline) {
+            throw new Error("DELEGATION_TOTAL_TIMEOUT: 等待会话锁期间总预算耗尽");
         }
     }
 
@@ -1065,9 +1080,9 @@ async function executeDelegation(delegationId, agentConfig, taskPromptContent, t
 
         while (state.currentRound < DELEGATION_MAX_ROUNDS) {
             state = assertDelegationNotCancelled(delegationId);
-            if (Date.now() - state.startTime > DELEGATION_TIMEOUT) {
+            if (Date.now() >= state.deadline) {
                 completionStatus = 'Failed';
-                finalReport = '委托任务执行超时。';
+                finalReport = 'DELEGATION_TOTAL_TIMEOUT: 委托总预算耗尽。';
                 break;
             }
 
@@ -1084,12 +1099,23 @@ async function executeDelegation(delegationId, agentConfig, taskPromptContent, t
                 messages: messagesForVCP,
                 max_tokens: agentConfig.maxOutputTokens,
                 temperature: agentConfig.temperature,
-                stream: false
+                stream: true
             };
-
-            const responseFromVCP = await axios.post(`${VCP_API_TARGET_URL}/chat/completions`, payloadForVCP, {
-                headers: { 'Authorization': `Bearer ${VCP_SERVER_ACCESS_KEY}`, 'Content-Type': 'application/json' },
-                timeout: (parseInt(process.env.PLUGIN_COMMUNICATION_TIMEOUT) || DEFAULT_PLUGIN_COMMUNICATION_TIMEOUT_MS)
+            const responseFromVCP = await readDelegationRound({
+                idleMs: state.idleTimeoutMs, deadline: state.deadline,
+                post: signal => axios.post(`${VCP_API_TARGET_URL}/chat/completions`, payloadForVCP, {
+                    headers: { 'Authorization': `Bearer ${VCP_SERVER_ACCESS_KEY}`, 'Content-Type': 'application/json', Accept: 'text/event-stream', 'X-VCP-Delegation-Activity': '1' },
+                    responseType: 'stream', timeout: 0, signal, maxRedirects: 0
+                }),
+                registerCancel: abort => {
+                    state.cancelRound = abort;
+                    if (state.cancelRequested) abort();
+                    return () => { delete state.cancelRound; };
+                },
+                onActivity: (kind, at) => {
+                    state.lastActivityType = kind;
+                    state.lastActivityAt = state.updatedAt = at;
+                }
             });
 
             // The inner handler inspected only fresh model output. Never re-scan
@@ -1184,8 +1210,7 @@ async function executeDelegation(delegationId, agentConfig, taskPromptContent, t
             messagesForVCP.push({ role: 'assistant', content: cleanedAssistantResponse });
 
             const requestedDelaySeconds = flowlock.nextHeartbeatSeconds || DEFAULT_HEARTBEAT_DELAY_SECONDS;
-            const elapsed = Date.now() - state.startTime;
-            const remainingTimeout = DELEGATION_TIMEOUT - elapsed;
+            const remainingTimeout = state.deadline - Date.now();
             const actualDelayMs = Math.min(
                 requestedDelaySeconds * 1000,
                 Math.max(0, remainingTimeout - 10000)
@@ -1221,10 +1246,12 @@ async function executeDelegation(delegationId, agentConfig, taskPromptContent, t
     } catch (err) {
         if (err && err.code === 'DELEGATION_CANCELLED') {
             completionStatus = 'Cancelled';
-            finalReport = `委托任务已取消。原因: ${err.message}`;
+            finalReport = `委托任务已取消。原因: ${activeDelegations.get(delegationId)?.cancelReason || err.message}。已派发的工具不保证停止。`;
         } else {
             completionStatus = 'Failed';
-            finalReport = `任务执行过程中发生异常: ${err.message}`;
+            const evidence = activeDelegations.get(delegationId);
+            const last = evidence?.lastActivityAt ? `${evidence.lastActivityType} @ ${new Date(evidence.lastActivityAt).toISOString()}` : '未观察到有效活动';
+            finalReport = `任务执行过程中发生异常: ${err.message}。最后有效活动: ${last}。已停止等待，未自动重试；已发出的工具操作不保证停止或回滚。`;
         }
     } finally {
         activeSessionLocks.delete(lockKey);

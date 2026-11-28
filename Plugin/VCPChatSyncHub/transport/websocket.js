@@ -27,6 +27,15 @@ try {
 
 let wss = null;
 let wsServerPort = null;
+// 绑定状态对外可观测。EADDRINUSE 只会触发一次异步 error 回调，之后本插件不再
+// 重试绑定，因此必须把"同步总线未启动"保留成可查询状态，而不是只落一行日志。
+let wsBindState = {
+  bound: false,
+  port: null,
+  lastError: null,
+  lastErrorMessage: null,
+  lastErrorAt: null,
+};
 
 function errorStageForPayload(payload, versionAccepted, currentStage) {
   if (!versionAccepted || payload?.type === "VERSION_CHECK") return "handshake";
@@ -143,6 +152,14 @@ function startWsServer({ port, syncToken, onMessage }) {
     wsServerPort = null;
   }
 
+  wsBindState = {
+    bound: false,
+    port,
+    lastError: null,
+    lastErrorMessage: null,
+    lastErrorAt: null,
+  };
+
   wss = new WebSocket.Server({
     host: "0.0.0.0",
     port,
@@ -153,12 +170,47 @@ function startWsServer({ port, syncToken, onMessage }) {
 
   wss.on("listening", () => {
     const logger = getLogger();
+    wsBindState = {
+      bound: true,
+      port,
+      lastError: null,
+      lastErrorMessage: null,
+      lastErrorAt: null,
+    };
     logger.logInfo("websocket", `WebSocket 同步总线已启动: ws://0.0.0.0:${port}`);
   });
 
   wss.on("error", (err) => {
     const logger = getLogger();
+    const code = err && err.code ? String(err.code) : "UNKNOWN";
+    wsBindState = {
+      bound: false,
+      port,
+      lastError: code,
+      lastErrorMessage: err && err.message ? String(err.message) : null,
+      lastErrorAt: Date.now(),
+    };
     logger.logOperation("websocket", "error", "wsServer", "error", `port=${port}, ${err.message}`);
+
+    if (code === "EADDRINUSE") {
+      // 绑定冲突是运维级故障：移动端同步会完全不可用，而本插件不会自动重试。
+      // 典型成因是上一代进程脱离了进程管理器仍在监听该端口（孤儿残留），
+      // 此时进程管理器的进程列表全部正常，只有端口归属能暴露真相。
+      logger.logOperation(
+        "websocket",
+        "bind_conflict",
+        "wsServer",
+        "error",
+        `port=${port} is already in use; mobile sync bus is DOWN and will not be retried`,
+      );
+      console.error(
+        `[VCPChatSyncHub] CRITICAL: port ${port} is already in use. ` +
+          `The mobile sync bus did NOT start and will not be retried automatically. ` +
+          `Identify the holder with "netstat -ano | findstr :${port}" (Windows) or ` +
+          `"ss -ltnp | grep :${port}" (Linux), then verify whether it is a stale instance ` +
+          `that escaped the process manager. Process-manager listings alone cannot reveal this.`,
+      );
+    }
   });
 
   wss.on("connection", (ws, req) => {
@@ -334,10 +386,31 @@ function stopWsServer() {
   } catch {}
   wss = null;
   wsServerPort = null;
+  wsBindState = {
+    bound: false,
+    port: null,
+    lastError: null,
+    lastErrorMessage: null,
+    lastErrorAt: null,
+  };
   setWss(null);
+}
+
+// 同步总线绑定状态快照。bound 为 true 才代表移动端同步真正可用；
+// listening 仅说明进程内持有 server 对象，不足以证明端口绑定成功。
+function getWsServerStatus() {
+  return {
+    bound: wsBindState.bound === true,
+    port: wsBindState.port,
+    lastError: wsBindState.lastError,
+    lastErrorMessage: wsBindState.lastErrorMessage,
+    lastErrorAt: wsBindState.lastErrorAt,
+    listening: !!(wss && wsServerPort !== null),
+  };
 }
 
 module.exports = {
   startWsServer,
   stopWsServer,
+  getWsServerStatus,
 };

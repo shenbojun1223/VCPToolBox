@@ -1181,6 +1181,10 @@ async function pushMessages14(frame, appDataPath, { ownerDto = true } = {}) {
       messages: frame.messages,
       db: getDb(),
       appDataPath,
+      // ownerDto=true 为手机契约（无 X-VCP-Sync-Contract 头），需要 parentId 兜底定位发言者；
+      // ownerDto=false 为桌面契约（desktop-full-v1），不得伪造 agentId，否则镜像与桌面
+      // 原件的 messageHash14 永久分歧并经字典序仲裁死锁在"推"。
+      fabricateAgentId: ownerDto,
     });
     // 坏附件已在投影阶段降级丢弃（消息正文保留）。Mobile 会拒绝未知响应字段，
     // 因此 warning 只落服务端日志，不写入 push 响应体。

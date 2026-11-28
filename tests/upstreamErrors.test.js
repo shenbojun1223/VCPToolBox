@@ -120,6 +120,58 @@ test('regression: deterministic HTTP 500 is fetched once with structured failure
   assert.equal(error?.attempt, 1);
 });
 
+for (const phase of ['initial', 'tool_continuation']) {
+  test(`AGY ${phase} escapes NUL text without changing history, media or tool arguments`, async () => {
+    const body = { model: 'agy-gemini-4-neon-xhigh', temperature: 0.7, messages: [
+      { role: 'system', content: 'system\0text' },
+      { role: 'user', content: 'Last Browser: C\0:\0\\\0 — literal \\u0000\n中文' },
+      { role: 'assistant', content: null, tool_calls: [{ function: { arguments: 'keep\0arguments' } }] },
+      { role: 'user', content: [{ type: 'text', text: 'receipt\0text' },
+        { type: 'text', text: 'second\0part' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }
+    ] };
+    const serialized = JSON.stringify(body);
+    const options = { body: serialized, method: 'POST', headers: { 'x-test': 'keep' } };
+    let sent;
+    await fetcher(async (_, request) => { sent = JSON.parse(request.body); return response(200); })(
+      'https://synthetic.invalid', options, { retries: 1, phase });
+    assert.equal(options.body, serialized);
+    assert.equal(JSON.stringify(body), serialized);
+    assert.equal(sent.messages[0].content, 'system\\u0000text');
+    assert.equal(sent.messages[1].content, 'Last Browser: C\\u0000:\\u0000\\\\u0000 — literal \\u0000\n中文');
+    assert.equal(sent.messages[3].content[0].text, 'receipt\\u0000text');
+    assert.equal(sent.messages[3].content[1].text, 'second\\u0000part');
+    assert.deepEqual(sent.messages[3].content[2], body.messages[3].content[2]);
+    assert.deepEqual(sent.messages[2], body.messages[2]);
+    assert.equal(sent.temperature, 0.7);
+  });
+}
+
+test('AGY NUL compatibility follows fallback model and leaves other providers unchanged', async () => {
+  const options = { body: JSON.stringify({ model: 'synthetic', messages: [{ role: 'user', content: 'a\0b' }] }) };
+  const sent = [];
+  const fetch = fetcher(async (_, request) => {
+    sent.push(JSON.parse(request.body));
+    return response(sent.length === 1 ? 503 : 200, 'unknown');
+  });
+  await fetch('https://synthetic.invalid', options, {
+    retries: 2, delay: 0, modelFallbackCandidates: ['synthetic', 'agy-gemini-4-neon-xhigh']
+  });
+  assert.equal(sent[0].messages[0].content, 'a\0b');
+  assert.equal(sent[1].messages[0].content, 'a\\u0000b');
+  assert.equal(JSON.parse(options.body).messages[0].content, 'a\0b');
+});
+
+test('AGY ordinary text and already escaped NUL spelling remain unchanged on the wire', async () => {
+  const body = JSON.stringify({ model: 'agy-gemini-4-neon-xhigh', messages: [
+    { role: 'user', content: 'literal \\u0000\n中文\ttext' }
+  ] });
+  let sent;
+  await fetcher(async (_, request) => { sent = request.body; return response(200); })(
+    'https://synthetic.invalid', { body }, { retries: 1 });
+  assert.equal(sent, body);
+});
+
 test('regression: tool continuation must surface failure instead of silent normal return', async () => {
   const f = fixture();
   await assert.rejects(f.handler.handle({}, f.res, f.first), e => e.status === 500 && e.phase === 'tool_continuation');
@@ -652,3 +704,65 @@ test('aborted token-401 classification preserves cancellation and does not repla
   assert.equal(calls, 1);
   assert.equal(body.destroyed, true);
 });
+
+for (const failed of [false, true]) {
+  test(`native metadata consumer: ${failed ? 'error plus DONE cannot authorize tools' : 'successful text stays separate'}`, async () => {
+    const f = fixture('normal', true);
+    const native = {
+      schema: 1, source: 'agy-native', requestId: 'native-consumer-request',
+      callId: 'step:2', revision: 0, sequence: 1, name: 'read_file',
+      status: 'running', evidence: 'transport_reported', detailsPolicy: 'withheld',
+    };
+    const finalNative = {
+      ...native, sequence: 2, status: 'unknown', evidence: 'missing_terminal',
+    };
+    const frame = value => `data: ${JSON.stringify(value)}\n\n`;
+    const metadataFrame = event => frame({
+      id: native.requestId, object: 'chat.completion.chunk', model: 'synthetic',
+      choices: [{ index: 0, delta: {}, finish_reason: null }],
+      vcp_native_tool: event,
+    });
+    // The existing fixture parser recognizes this text as a synthetic call.
+    // On a failed turn it must never reach either executor.
+    const text = failed ? '合成工具调用' : 'synthetic ordinary answer';
+    const wire = metadataFrame(native) + frame({
+      choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+    }) + metadataFrame(finalNative) + (failed
+      ? frame({ error: {
+          code: 'native_tool_observed', type: 'bridge_error',
+          message: 'Synthetic native event rejection.',
+        } })
+      : frame({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+    ) + 'data: [DONE]\n\n';
+    // Exercise split UTF-8 and split metadata JSON, not just whole-frame input.
+    f.first.body = Readable.from(Array.from(Buffer.from(wire), byte => Buffer.from([byte])));
+    await f.handler.handle({}, f.res, f.first);
+    const values = consumeSse(f.res.chunks);
+    const objects = values.filter(value => value !== '[DONE]');
+    const forwarded = objects.filter(value => value.vcp_native_tool);
+    assert.deepEqual(forwarded.map(value => value.vcp_native_tool), [native, finalNative]);
+    for (const value of forwarded) {
+      assert.equal(value.id, value.vcp_native_tool.requestId);
+      assert.equal(value.object, 'chat.completion.chunk');
+      assert.deepEqual(value.choices, [{ index: 0, delta: { content: '' }, finish_reason: null }]);
+      assert.equal(Object.hasOwn(value, 'error'), false);
+    }
+    const visible = objects.map(value => value.choices?.[0]?.delta?.content ?? '').join('');
+    assert.ok(visible.startsWith(text));
+    assert.equal(visible.includes(native.requestId), false);
+    assert.equal(visible.includes('transport_reported'), false);
+    assert.equal(f.counters.tools, 0);
+    assert.equal(f.counters.fetches, 0);
+    assert.equal(f.res.ends, 1);
+    assert.equal(values.filter(value => value === '[DONE]').length, 1);
+    if (failed) {
+      assert.ok(objects.some(value => value.vcp_status?.code === 'UPSTREAM_STREAM_ERROR'));
+      assert.equal(objects.some(value => value.choices?.[0]?.finish_reason === 'stop'), false);
+      assert.match(visible, /native_tool_observed/);
+    } else {
+      assert.equal(visible, text);
+      assert.equal(objects.filter(value => value.choices?.[0]?.finish_reason === 'stop').length, 1);
+      assert.equal(objects.some(value => value.vcp_status?.code === 'UPSTREAM_STREAM_ERROR'), false);
+    }
+  });
+}

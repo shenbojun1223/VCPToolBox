@@ -47,6 +47,9 @@ async function projectMobileMessage({
   db,
   appDataPath,
   warnings: sharedWarnings = null,
+  // agentId 进入 wire 哈希输入。手机契约依赖 parentId 兜底定位发言者；桌面契约必须
+  // 关闭该兜底，否则会给原本不带 agentId 的消息伪造字段，令镜像与桌面原件哈希永久分歧。
+  fabricateAgentId = true,
 }) {
   // 坏附件采用与 Pull 路径（canonicalizeTopicFrame）一致的降级语义：
   // canonicalizeAttachment 已丢弃该附件并记录 warning，此处不得因此拒收整条消息，
@@ -101,8 +104,12 @@ async function projectMobileMessage({
   if (!isUser) {
     desktop.isThinking = canonical.isThinking ?? false;
     desktop.finishReason = canonical.finishReason || "completed";
-    const agentId = canonical.agentId || (isGroup ? null : parentId);
-    if (agentId) desktop.agentId = agentId;
+    const ownAgentId = typeof canonical.agentId === "string" && canonical.agentId
+      ? canonical.agentId
+      : null;
+    const agentId = ownAgentId || (isGroup ? null : parentId);
+    // 自带 agentId 一律保留；仅"凭 parentId 伪造"受 fabricateAgentId 约束。
+    if (ownAgentId || (fabricateAgentId && agentId)) desktop.agentId = agentId;
     if (isGroup) {
       desktop.isGroupMessage = true;
       desktop.groupId = canonical.groupId || parentId;
@@ -129,6 +136,7 @@ async function projectMobileTopic({
   messages,
   db,
   appDataPath,
+  fabricateAgentId = true,
 }) {
   if (
     typeof topicId !== "string" ||
@@ -160,6 +168,7 @@ async function projectMobileTopic({
       db,
       appDataPath,
       warnings,
+      fabricateAgentId,
     });
     if (seen.has(result.message.id)) {
       throw new SyncProtocolError(

@@ -377,11 +377,24 @@ async function resolveAllVariables(text, model, role, context, processingStack =
                 let expandedText;
                 try {
                     const foldObj = await toolboxManager.getFoldObject(alias);
-                    expandedText = await resolveDynamicFoldProtocol(
-                        foldObj,
-                        context,
-                        `{{${alias}}}`
-                    );
+                    // 与 injectStaticPluginPlaceholders 保持一致：显式静态折叠模式跳过语义向量判定，
+                    // 使 system 前缀在跨轮保持逐字节稳定（Anthropic prompt cache 按前缀匹配）。
+                    // 标记此时尚未被 removeStaticFoldModePlaceholders 清除，可直接从当前文本提取。
+                    const toolboxFoldMode = extractStaticFoldMode(processedText);
+                    const isFoldObject = foldObj && typeof foldObj === 'object' && foldObj.vcp_dynamic_fold;
+                    if (isFoldObject && toolboxFoldMode === 'lite') {
+                        expandedText = resolveStaticFoldLite(foldObj);
+                        if (context.DEBUG_MODE) console.log(`[StaticFold] toolbox {{${alias}}} 使用 Lite 模式，跳过语义向量判定。`);
+                    } else if (isFoldObject && toolboxFoldMode === 'full') {
+                        expandedText = resolveStaticFoldFull(foldObj);
+                        if (context.DEBUG_MODE) console.log(`[StaticFold] toolbox {{${alias}}} 使用 Full 模式，跳过语义向量判定。`);
+                    } else {
+                        expandedText = await resolveDynamicFoldProtocol(
+                            foldObj,
+                            context,
+                            `{{${alias}}}`
+                        );
+                    }
                 } finally {
                     processingStack.delete(stackKey);
                 }
