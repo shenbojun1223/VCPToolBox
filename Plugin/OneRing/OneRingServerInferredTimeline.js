@@ -175,10 +175,17 @@ class ServerInferredTimelineStrategy {
         const pushInjectedAfter = (originalIndex, injectedMessages) => {
             if (!Array.isArray(injectedMessages) || injectedMessages.length === 0 || !Number.isInteger(originalIndex)) return false;
             if (originalIndex < 0 || originalIndex >= originalMessages.length) return false;
-            if (!injectedAfterOriginalIndex.has(originalIndex)) {
-                injectedAfterOriginalIndex.set(originalIndex, []);
+            let targetIdx = originalIndex;
+            while (targetIdx + 1 < originalMessages.length && (
+                originalMessages[targetIdx + 1]?.role === 'tool' ||
+                originalMessages[targetIdx + 1]?.role === 'function'
+            )) {
+                targetIdx++;
             }
-            injectedAfterOriginalIndex.get(originalIndex).push(...injectedMessages);
+            if (!injectedAfterOriginalIndex.has(targetIdx)) {
+                injectedAfterOriginalIndex.set(targetIdx, []);
+            }
+            injectedAfterOriginalIndex.get(targetIdx).push(...injectedMessages);
             return true;
         };
 
@@ -207,7 +214,11 @@ class ServerInferredTimelineStrategy {
         const flushPendingBefore = (originalIndex) => {
             if (pendingInjected.length === 0 || !Number.isInteger(originalIndex)) return;
             let targetIdx = originalIndex;
-            while (targetIdx > 0 && this._isInjectedV3At(originalMessages, targetIdx - 1)) {
+            while (targetIdx > 0 && (
+                this._isInjectedV3At(originalMessages, targetIdx - 1) ||
+                originalMessages[targetIdx]?.role === 'tool' ||
+                originalMessages[targetIdx]?.role === 'function'
+            )) {
                 targetIdx--;
             }
             if (!injectedBeforeOriginalIndex.has(targetIdx)) {

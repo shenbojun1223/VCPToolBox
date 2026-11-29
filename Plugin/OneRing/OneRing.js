@@ -913,6 +913,11 @@ function mergeConversationByOneRingTimestamp(messages) {
                 // 不能用 min/max 容忍倒序，否则会把 06:47 注入到 09:36 后面，造成上下文时间线乱套。
                 if (!left.timestamp || !right.timestamp) continue;
                 if (!(left.timestamp < right.timestamp)) continue;
+                // 不得在带 tool_calls/function_call 的 assistant 消息与紧随其后的 tool 回执之间插入历史块。
+                if (left.message?.role === 'assistant' &&
+                    ((Array.isArray(left.message.tool_calls) && left.message.tool_calls.length > 0) || Boolean(left.message.function_call))) {
+                    continue;
+                }
 
                 if (injected.timestamp > left.timestamp && injected.timestamp < right.timestamp) {
                     markInjectedAnchor(injected, left);
@@ -1062,8 +1067,11 @@ async function dedupeAdjacentSimilarConversation(messages, threshold = 0.98) {
         }
 
         const prev = result[result.length - 1];
+        const involvesToolCalls = (Array.isArray(prev?.tool_calls) && prev.tool_calls.length > 0) || Boolean(prev?.function_call)
+            || (Array.isArray(message?.tool_calls) && message.tool_calls.length > 0) || Boolean(message?.function_call);
         if (
             prev &&
+            !involvesToolCalls &&
             prev.role === message.role &&
             (prev.role === 'user' || prev.role === 'assistant') &&
             await fuzzyPool.similarity(fuzzy.extractText(prev.content), fuzzy.extractText(message.content)) >= threshold
@@ -1686,11 +1694,21 @@ class OneRingPreprocessor {
         }
 
         const result = [];
-        for (const message of messages) {
+        for (let i = 0; i < messages.length; i++) {
+            const message = messages[i];
             if (!message || message.role !== 'assistant') {
                 result.push(message);
                 continue;
             }
+
+            const hasToolCalls = (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) || Boolean(message.function_call);
+            const flushContiguousToolReplies = () => {
+                if (!hasToolCalls) return;
+                while (i + 1 < messages.length && (messages[i + 1]?.role === 'tool' || messages[i + 1]?.role === 'function')) {
+                    i++;
+                    result.push(messages[i]);
+                }
+            };
 
             const timelineMeta = getOneRingTimelineMeta(message);
             if (preserveUnverifiedTailTags) {
@@ -1704,6 +1722,7 @@ class OneRingPreprocessor {
                 result.push(cloneMessageWithOneRingMetadata(message, {
                     content: projectOneRingContentForClaude(message.content, timelineMeta)
                 }));
+                flushContiguousToolReplies();
                 const noticeMessage = {
                     role: 'user',
                     content: `[系统提示:][OneRing通知:上一条消息由${timelineMeta.senderName}于${timelineMeta.timestamp}发送于${timelineMeta.frontendSource}]`
@@ -1722,6 +1741,7 @@ class OneRingPreprocessor {
             result.push(cloneMessageWithOneRingMetadata(message, {
                 content: this._stripTailTagFromContent(message.content)
             }));
+            flushContiguousToolReplies();
             const noticeMessage = {
                 role: 'user',
                 content: `[系统提示:][OneRing通知:上一条消息由${meta.senderName}于${meta.timestamp}发送于${meta.frontendSource}]`
@@ -1984,10 +2004,17 @@ class OneRingPreprocessor {
         const pushInjectedAfter = (originalIndex, injectedMessages) => {
             if (!Array.isArray(injectedMessages) || injectedMessages.length === 0 || !Number.isInteger(originalIndex)) return false;
             if (originalIndex < 0 || originalIndex >= originalMessages.length) return false;
-            if (!injectedAfterOriginalIndex.has(originalIndex)) {
-                injectedAfterOriginalIndex.set(originalIndex, []);
+            let targetIdx = originalIndex;
+            while (targetIdx + 1 < originalMessages.length && (
+                originalMessages[targetIdx + 1]?.role === 'tool' ||
+                originalMessages[targetIdx + 1]?.role === 'function'
+            )) {
+                targetIdx++;
             }
-            injectedAfterOriginalIndex.get(originalIndex).push(...injectedMessages);
+            if (!injectedAfterOriginalIndex.has(targetIdx)) {
+                injectedAfterOriginalIndex.set(targetIdx, []);
+            }
+            injectedAfterOriginalIndex.get(targetIdx).push(...injectedMessages);
             return true;
         };
 
@@ -2016,7 +2043,11 @@ class OneRingPreprocessor {
         const flushPendingBefore = (originalIndex) => {
             if (pendingInjected.length === 0 || !Number.isInteger(originalIndex)) return;
             let targetIdx = originalIndex;
-            while (targetIdx > 0 && this._isInjectedV3MessageAt(originalMessages, targetIdx - 1)) {
+            while (targetIdx > 0 && (
+                this._isInjectedV3MessageAt(originalMessages, targetIdx - 1) ||
+                originalMessages[targetIdx]?.role === 'tool' ||
+                originalMessages[targetIdx]?.role === 'function'
+            )) {
                 targetIdx--;
             }
             if (!injectedBeforeOriginalIndex.has(targetIdx)) {

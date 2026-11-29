@@ -1,6 +1,7 @@
 'use strict';
 const { guardMarkdownDataImagesForUpstream } = require('./markdownDataImageGuard.js');
 const { projectNativeToolResultMedia } = require('./nativeToolResultMedia.js');
+const { projectHostedFcHistoryForUpstream } = require('./hostedFcHistoryProjection.js');
 
 let lastTimestampMs = 0;
 const START_PREFIX = '<<<[VCP_TOOL_BATCH_START:';
@@ -168,7 +169,7 @@ function projectBatchWrapperText(text, role) {
 const DISPLAY_NAME_ROLES = new Set(['system', 'developer', 'user', 'assistant']);
 
 /** Request-only projection. Preserve native tool/function names and internal history. */
-function projectToolBatchForUpstream(body) {
+function projectToolBatchForUpstream(body, options = null) {
     if (!body || !Array.isArray(body.messages)) return body;
     let messages = body.messages;
     body.messages.forEach((message, index) => {
@@ -200,10 +201,13 @@ function projectToolBatchForUpstream(body) {
         if (stripName) delete next.name;
         messages[index] = next;
     });
-    const projected = projectNativeToolResultMedia(
-        guardMarkdownDataImagesForUpstream(messages === body.messages ? body : { ...body, messages })
+    const projected = projectHostedFcHistoryForUpstream(
+        projectNativeToolResultMedia(
+            guardMarkdownDataImagesForUpstream(messages === body.messages ? body : { ...body, messages })
+        ),
+        options
     );
-    // Both media projections may rebuild the array. Retain request-local, non-index metadata.
+    // Media and hosted-history projections may rebuild the array. Retain request-local, non-index metadata.
     if (projected.messages !== messages) {
         for (const key of Reflect.ownKeys(messages)) {
             if (typeof key === 'string' && /^(?:length|0|[1-9]\d*)$/.test(key)) continue;

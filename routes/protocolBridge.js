@@ -10,6 +10,7 @@ const {
     REASONING_KEYS,
     extractReasoningTextFromSources
 } = require('../modules/reasoningContentAdapter.js');
+const { isHostedVcptoolsChunk } = require('../modules/hostedFcHistoryProjection.js');
 
 const DEBUG_MODE = (process.env.DebugMode || 'False').toLowerCase() === 'true';
 const RESPONSE_RETRY_SUPPRESSION_WINDOW_MS = parseInt(process.env.PROTOCOL_BRIDGE_RETRY_SUPPRESSION_MS || '15000', 10);
@@ -1295,6 +1296,12 @@ async function forwardToChatCompletions(req, res, {
     // 原生 function tools 字段不参与 messages/RAG/变量处理；在转发本地 chat 链路前作为受保护字段加回。
     attachProtectedToolFields(chatBody, originalBody);
 
+    // 当请求未声明客户端工具字段（由 6005 托管 vcptools）时，剥离仅给 VChat 渲染用的 vcptools 流式展示帧，
+    // 防止外部 Responses/Anthropic/Gemini 客户端将其误判为待执行的本地函数调用。
+    const allowFilterHosted = String(req.headers['x-vcp-filter-hosted-vcptools'] ?? '').trim().toLowerCase() !== 'false';
+    const filterHostedVcptools = allowFilterHosted && !['tools', 'tool_choice', 'functions', 'function_call']
+        .some(key => Object.hasOwn(chatBody, key));
+
     // 保留原始请求中可能有用的字段（如 requestId、messageId 等 VCP 特有字段）。
     // Codex Responses API 通常不会带 VCP 自定义 ID；为同构重试生成稳定 ID，便于主链路识别/缓存/中断追踪。
     if (originalBody?.requestId) chatBody.requestId = originalBody.requestId;
@@ -1413,6 +1420,16 @@ async function forwardToChatCompletions(req, res, {
 
                 try {
                     const json = JSON.parse(data);
+                    if (filterHostedVcptools && isHostedVcptoolsChunk(json)) {
+                        if (json?.usage) {
+                            lastUsage = json.usage;
+                            if (typeof transformer.onUsage === 'function') transformer.onUsage(json.usage);
+                        }
+                        if (json?.model && typeof transformer.onModel === 'function') {
+                            transformer.onModel(json.model);
+                        }
+                        continue;
+                    }
                     const choice = json?.choices?.[0];
                     if (typeof transformer.onReasoning === 'function') {
                         transformer.onReasoning(choice?.delta, choice?.message, choice);

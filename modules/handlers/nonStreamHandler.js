@@ -295,7 +295,7 @@ class NonStreamHandler {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}`, ...openCodeGoSessionHeader },
-        body: JSON.stringify(projectToolBatchForUpstream(body)),
+        body: JSON.stringify(projectToolBatchForUpstream(body, { ownsNativeVcpTools: this.context.ownsNativeVcpTools === true })),
         signal: abortController.signal,
       },
       { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates, timelineTrace, phase: label === 'initial' ? 'initial' : 'tool_continuation' }
@@ -329,7 +329,10 @@ class NonStreamHandler {
     let delegationBudgetStop = null;
     const checkLoopBudget = (messages) => {
       if (!budgetGuard?.active) return null;
-      const build = () => projectToolBatchForUpstream({ ...originalBody, messages, stream: false });
+      const build = () => projectToolBatchForUpstream(
+        { ...originalBody, messages, stream: false },
+        { ownsNativeVcpTools: this.context.ownsNativeVcpTools === true }
+      );
       let body = build();
       let check = budgetGuard.check(body, 'tool_loop', { silent: budgetGuard.enforcing });
       if (check.over && budgetGuard.enforcing) {

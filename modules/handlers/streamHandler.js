@@ -751,7 +751,10 @@ class StreamHandler {
      * 超预算时先把本轮之前的工具结果压缩成摘要（当前轮不动），仍然超才停止。
      */
     const prepareLoopRequest = (roundStartIndex, loopMessages = currentMessagesForLoop) => {
-      const build = () => projectToolBatchForUpstream({ ...originalBody, messages: loopMessages, stream: true });
+      const build = () => projectToolBatchForUpstream(
+        { ...originalBody, messages: loopMessages, stream: true },
+        { ownsNativeVcpTools: this.context.ownsNativeVcpTools === true }
+      );
       let body = build();
       if (!budgetGuard?.active) return body;
       let check = budgetGuard.check(body, 'tool_loop', { silent: budgetGuard.enforcing });
@@ -821,9 +824,10 @@ class StreamHandler {
             ...openCodeGoSessionHeader,
             Accept: 'text/event-stream'
           },
-          body: JSON.stringify(noteLoopRequest(projectToolBatchForUpstream({
-            ...originalBody, messages: currentMessagesForLoop, stream: true
-          }))),
+          body: JSON.stringify(noteLoopRequest(projectToolBatchForUpstream(
+            { ...originalBody, messages: currentMessagesForLoop, stream: true },
+            { ownsNativeVcpTools: this.context.ownsNativeVcpTools === true }
+          ))),
           signal: abortController.signal
         }, {
           retries: 1, delay: apiRetryDelay, debugMode: DEBUG_MODE,
