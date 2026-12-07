@@ -17,155 +17,8 @@ const https = require('https');
 const finalContextStore = require('./finalContextStore.js');
 const { appendBudgetNotice } = require('./softContextBudget.js');
 const { resolveOpenCodeGoSession } = require('./opencodeGoSession.js');
-const { createRequestSourcePrivacyPolicy, SourcePrivacyFallbackError, SourcePrivacyProcessingError } = require('./sourcePrivacyPolicy.js');
-// AICW 内层禁工具消费回执（opt-in，本机控制头）：仅在显式控制头存在时启用，普通请求零影响。
-const { beginVcpToolForbiddenReceipt, emitVcpToolForbiddenReceipt } = require('./vcpToolForbiddenReceipt.js');
-
-// AICW inner tool-forbidden consumption receipt: the ONE fail-closed exit for an
-// explicit (opt-in) violation. Fixed codes only - the raw control header, the raw
-// body, the model and every credential are never echoed - and the reserved receipt
-// namespace is force-overwritten with `rejected:<code>`.
-const VCP_TFR_REFUSAL_MESSAGE = '[VCP_TFR] the local tool-forbidden receipt check failed; the request was stopped before model dispatch.';
-
-class VcpToolForbiddenRefusal extends Error {
-  constructor(receiptCode) {
-    const fixed = typeof receiptCode === 'string' && /^[a-z0-9_]{1,64}$/.test(receiptCode) ? receiptCode : 'control_invalid';
-    super('vcp_tfr_' + fixed);
-    this.name = 'VcpToolForbiddenRefusal';
-    this.receiptCode = fixed;
-    this.code = 'vcp_tfr_' + fixed;
-    this.status = 400;
-  }
-}
-
-// The ONE fail-closed writer: it answers with a fixed-code JSON error. Only fixed codes
-// leave this module - no raw control header, no raw body, no model and no credential is
-// ever echoed. The reserved receipt namespace was already force-overwritten by
-// refuseVcpToolForbiddenReceipt with `rejected:<code>`.
-function respondVcpToolForbiddenRefusal(res, refusal) {
-  if (!res || typeof res.json !== 'function' || typeof res.setHeader !== 'function') return false;
-  if (res.headersSent || res.writableEnded || res.destroyed) return false;
-  const status = refusal && refusal.status ? refusal.status : 400;
-  res.status(status).json({
-    error: { type: 'upstream_error', status, code: refusal && refusal.code ? refusal.code : 'vcp_tfr_control_invalid', message: VCP_TFR_REFUSAL_MESSAGE }
-  });
-  return true;
-}
-
-function respondSourcePrivacyFailure(res, error) {
-  if (!res || typeof res.status !== 'function' || typeof res.json !== 'function' ||
-      res.headersSent || res.writableEnded || res.destroyed) return false;
-  res.status(error.status).json({
-    error: {
-      type: error.status === 400 ? 'invalid_request' : 'internal_error',
-      status: error.status,
-      code: error.code,
-      message: error.message
-    }
-  });
-  return true;
-}
-
-function refuseVcpToolForbiddenReceipt(res, binding, code) {
-  const refusal = new VcpToolForbiddenRefusal(code);
-  emitVcpToolForbiddenReceipt(res, {
-    binding,
-    markerConsumed: binding && binding.markerConsumed === true,
-    toolForbidden: false,
-    toolParsingSkipped: false,
-    toolsExecuted: 0,
-    responseText: ''
-  });
-  // The refused token is ALWAYS the fixed code of THIS refusal (the code is sanitised
-  // by VcpToolForbiddenRefusal): the single emission above cannot decide the token of an
-  // emission-time refusal (for example a valid binding whose real backend identity could
-  // not be observed), and the reserved namespace must never end up with a less specific
-  // refusal token than the answered error code.
-  if (res && typeof res.setHeader === 'function') {
-    res.setHeader('x-aicw-tfr-receipt', 'rejected:' + refusal.receiptCode);
-  }
-  return refusal;
-}
-
-// AICW request-private single-attempt limit (opt-in, local control header): the ONE
-// legal value is the string "1" and an ABSENT header leaves every ordinary request
-// byte-identical to the frozen path. The control value selects a request-private
-// budget that is occupied at the REAL upstream fetch boundary, so the initial send,
-// an inner fetch retry, a semantic model fallback, a response-read re-send and any
-// later call of the same request share ONE attempt. No credential, no task and no
-// cross-request state is added.
-const SINGLE_ATTEMPT_HEADER = 'x-vcp-single-attempt';
-const SINGLE_ATTEMPT_REFUSAL_MESSAGE = '[VCP_SINGLE_ATTEMPT] the request-private single upstream attempt limit refused this request before model dispatch.';
-const SINGLE_ATTEMPT_CODE_RE = /^vcp_single_attempt_[a-z0-9_]{1,48}$/;
-
-class VcpSingleAttemptRefusal extends Error {
-  constructor(code) {
-    const fixed = typeof code === 'string' && SINGLE_ATTEMPT_CODE_RE.test(code) ? code : 'vcp_single_attempt_control_invalid';
-    super(fixed);
-    this.name = 'VcpSingleAttemptRefusal';
-    this.code = fixed;
-    this.receiptCode = fixed;
-    this.status = 400;
-  }
-}
-
-// The ONE fail-closed writer of this control: fixed code only - the raw control value,
-// the raw body, the model and every credential are never echoed, and the failure is
-// answered before any upstream dispatch.
-function respondVcpSingleAttemptRefusal(res, refusal) {
-  if (!res || typeof res.json !== 'function' || typeof res.setHeader !== 'function') return false;
-  if (res.headersSent || res.writableEnded || res.destroyed) return false;
-  const status = refusal && refusal.status ? refusal.status : 400;
-  res.status(status).json({
-    error: { type: 'upstream_error', status, code: refusal && refusal.code ? refusal.code : 'vcp_single_attempt_control_invalid', message: SINGLE_ATTEMPT_REFUSAL_MESSAGE }
-  });
-  return true;
-}
-
-// A refusal always answers with a fixed code. When the request also carries a VALID
-// tool-forbidden binding, the reserved receipt namespace is force-overwritten with the
-// same refusal token; the TFR protocol itself (control shape, receipt fields) is never
-// touched or extended.
-function refuseVcpSingleAttempt(res, binding, code) {
-  const refusal = new VcpSingleAttemptRefusal(code);
-  if (binding && binding.active === true) {
-    refuseVcpToolForbiddenReceipt(res, binding, refusal.receiptCode);
-  }
-  return refusal;
-}
-
-// Presence and value of the ONE reserved control key. A header map spelling the same
-// reserved key under more than one case-variant name is ambiguous and refused, and a
-// present value that is not the exact string "1" is refused by type/value instead of
-// being coerced. Only "no own entry at all" means the mechanism is off.
-function readSingleAttemptControlHeader(req) {
-  if (!req || typeof req.headers !== 'object' || req.headers === null || Array.isArray(req.headers)) {
-    return { present: false, ambiguous: false, value: null };
-  }
-  let present = false;
-  let ambiguous = false;
-  let value = null;
-  for (const [name, entry] of Object.entries(req.headers)) {
-    if (String(name).toLowerCase() !== SINGLE_ATTEMPT_HEADER) continue;
-    if (present) { ambiguous = true; break; }
-    present = true;
-    value = entry;
-  }
-  return { present, ambiguous, value };
-}
-
-// The ONE request-private budget. It is occupied once per REAL upstream attempt and is
-// never refunded on a network error, an HTTP failure, a body error or a cancel, never
-// recreated for a later call of the same request and never shared between requests.
-function createSingleAttemptBudget() {
-  let consumed = false;
-  return {
-    consume() {
-      if (consumed) throw new VcpSingleAttemptRefusal('vcp_single_attempt_exhausted');
-      consumed = true;
-    }
-  };
-}
+const { createRequestSourcePrivacyPolicy, SourcePrivacyFallbackError, SourcePrivacyProcessingError, respondSourcePrivacyFailure } = require('./sourcePrivacyPolicy.js');
+const { beginVcpToolForbiddenReceipt, refuseVcpToolForbiddenReceipt, prepareRequestControlGate, handleRequestControlError } = require('./vcpToolForbiddenReceipt.js');
 const { isolateNativeToolsForUpstream, isolateNativeToolRequestOptions } = require('./nativeToolIsolation.js');
 const { withStreamUsage } = require('./streamUsageOption.js');
 
@@ -983,55 +836,9 @@ class ChatCompletionHandler {
 
     const id = req.body.requestId || req.body.messageId;
     let originalBody = req.body;
-    // AICW inner tool-forbidden consumption receipt: the entry pre-check runs FIRST -
-    // before the response-cache replay and before ANY processing that could change the
-    // bound message projection (sanitise/consume/prune/redirect). An absent control
-    // header keeps the ordinary request path byte-identical to the frozen source; a
-    // present header is an explicit opt-in, and every illegal / ambiguous /
-    // non-`stream:false` value fails closed before model dispatch, never a downgrade.
-    const vcpToolForbiddenReceipt = beginVcpToolForbiddenReceipt(req, originalBody);
-    if (vcpToolForbiddenReceipt !== null && vcpToolForbiddenReceipt.valid !== true) {
-      const refusal = refuseVcpToolForbiddenReceipt(res, vcpToolForbiddenReceipt, vcpToolForbiddenReceipt.code || 'control_invalid');
-      respondVcpToolForbiddenRefusal(res, refusal);
-      return;
-    }
-    // AICW request-private single-attempt opt-in: only the exact string "1" switches the
-    // mechanism on, and it is accepted only together with a VALID tool-forbidden binding
-    // (which already requires an explicit `stream: false`). Every absent, illegal,
-    // ambiguous or non-matching input is refused with a fixed code BEFORE preprocessing,
-    // tool parsing or model dispatch; the budget itself is created here and stays private
-    // to this one request.
-    const singleAttemptControl = readSingleAttemptControlHeader(req);
-    let singleAttemptBudget = null;
-    if (singleAttemptControl.present) {
-      const singleAttemptControlCode = singleAttemptControl.ambiguous ? 'vcp_single_attempt_control_ambiguous'
-        : typeof singleAttemptControl.value !== 'string' ? 'vcp_single_attempt_control_type'
-        : singleAttemptControl.value !== '1' ? 'vcp_single_attempt_control_value'
-        : null;
-      if (singleAttemptControlCode !== null) {
-        respondVcpSingleAttemptRefusal(res, refuseVcpSingleAttempt(res, vcpToolForbiddenReceipt, singleAttemptControlCode));
-        return;
-      }
-      if (vcpToolForbiddenReceipt === null || vcpToolForbiddenReceipt.valid !== true) {
-        respondVcpSingleAttemptRefusal(res, refuseVcpSingleAttempt(res, vcpToolForbiddenReceipt, 'vcp_single_attempt_requires_tfr'));
-        return;
-      }
-      singleAttemptBudget = createSingleAttemptBudget();
-    }
-
-    // The request-scoped dispatch boundary: in single-attempt mode EVERY upstream send
-    // of THIS request goes through this wrapper, so the one shared budget and the
-    // no-redirect rule also cover the inner fetch retry, the semantic model fallback and
-    // each NonStreamHandler re-send. An ordinary request keeps the exact frozen function.
-    const requestFetchWithRetry = singleAttemptBudget === null
-      ? observedFetchWithRetry
-      : (url, options, retryOptions = {}) => observedFetchWithRetry(url, options, {
-        ...retryOptions,
-        retries: 1,
-        modelFallbackCandidates: null,
-        attemptBudget: singleAttemptBudget,
-        redirect: 'error'
-      });
+    const controlGate = prepareRequestControlGate(req, res, originalBody, observedFetchWithRetry);
+    if (controlGate.handled) return;
+    const { vcpToolForbiddenReceipt, requestFetchWithRetry } = controlGate;
     const requestFetchWithUsage = withStreamUsage(requestFetchWithRetry);
 
     const vcpchatExtensions = originalBody && typeof originalBody === 'object'
@@ -1789,21 +1596,7 @@ class ChatCompletionHandler {
         respondSourcePrivacyFailure(res, error);
         return;
       }
-      // Explicit opt-in refusal: fixed code only, answered BEFORE the generic failure
-      // path so the reserved receipt namespace and the HTTP status stay exact.
-      if (error instanceof VcpToolForbiddenRefusal) {
-        respondVcpToolForbiddenRefusal(res, error);
-        return;
-      }
-      // Request-private single-attempt refusal (fixed code only): answered before the
-      // generic failure path so the HTTP status and the reserved receipt namespace stay
-      // exact - a valid TFR binding keeps the already forced `rejected:<code>` token and
-      // a TFR-less request never grows a receipt header it did not opt into.
-      if (error instanceof VcpSingleAttemptRefusal) {
-        refuseVcpSingleAttempt(res, vcpToolForbiddenReceipt, error.code);
-        respondVcpSingleAttemptRefusal(res, error);
-        return;
-      }
+      if (handleRequestControlError(res, error, vcpToolForbiddenReceipt)) return;
       if (error.name === 'AbortError') {
         if (error instanceof UpstreamError && error.status !== null && requestDiagnostic?.upstreamError) {
           requestDiagnostic.upstreamError(error);

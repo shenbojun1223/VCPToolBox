@@ -63,6 +63,20 @@ function isClaudeSourcePrivacyEnabled(context) {
     return !!policy && policy.enabled === true && isClaudeBackendModel(policy.backendModel);
 }
 
+function respondSourcePrivacyFailure(res, error) {
+    if (!res || typeof res.status !== 'function' || typeof res.json !== 'function' ||
+        res.headersSent || res.writableEnded || res.destroyed) return false;
+    res.status(error.status).json({
+        error: {
+            type: error.status === 400 ? 'invalid_request' : 'internal_error',
+            status: error.status,
+            code: error.code,
+            message: error.message
+        }
+    });
+    return true;
+}
+
 module.exports = {
     CLAUDE_BACKEND_MODEL,
     CLAUDE_BACKEND_MODELS,
@@ -70,5 +84,6 @@ module.exports = {
     SourcePrivacyProcessingError,
     isClaudeBackendModel,
     createRequestSourcePrivacyPolicy,
-    isClaudeSourcePrivacyEnabled
+    isClaudeSourcePrivacyEnabled,
+    respondSourcePrivacyFailure
 };

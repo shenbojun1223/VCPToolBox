@@ -191,16 +191,174 @@ function emitVcpToolForbiddenReceipt(res, facts) {
   return built.ok === true;
 }
 
+const VCP_TFR_REFUSAL_MESSAGE = '[VCP_TFR] the local tool-forbidden receipt check failed; the request was stopped before model dispatch.';
+
+class VcpToolForbiddenRefusal extends Error {
+  constructor(receiptCode) {
+    const fixed = typeof receiptCode === 'string' && /^[a-z0-9_]{1,64}$/.test(receiptCode) ? receiptCode : 'control_invalid';
+    super('vcp_tfr_' + fixed);
+    this.name = 'VcpToolForbiddenRefusal';
+    this.receiptCode = fixed;
+    this.code = 'vcp_tfr_' + fixed;
+    this.status = 400;
+  }
+}
+
+function respondVcpToolForbiddenRefusal(res, refusal) {
+  if (!res || typeof res.json !== 'function' || typeof res.setHeader !== 'function') return false;
+  if (res.headersSent || res.writableEnded || res.destroyed) return false;
+  const status = refusal && refusal.status ? refusal.status : 400;
+  res.status(status).json({
+    error: { type: 'upstream_error', status, code: refusal && refusal.code ? refusal.code : 'vcp_tfr_control_invalid', message: VCP_TFR_REFUSAL_MESSAGE }
+  });
+  return true;
+}
+
+function refuseVcpToolForbiddenReceipt(res, binding, code) {
+  const refusal = new VcpToolForbiddenRefusal(code);
+  emitVcpToolForbiddenReceipt(res, {
+    binding,
+    markerConsumed: binding && binding.markerConsumed === true,
+    toolForbidden: false,
+    toolParsingSkipped: false,
+    toolsExecuted: 0,
+    responseText: ''
+  });
+  if (res && typeof res.setHeader === 'function') {
+    res.setHeader(RECEIPT_HEADER, 'rejected:' + refusal.receiptCode);
+  }
+  return refusal;
+}
+
+const SINGLE_ATTEMPT_HEADER = 'x-vcp-single-attempt';
+const SINGLE_ATTEMPT_REFUSAL_MESSAGE = '[VCP_SINGLE_ATTEMPT] the request-private single upstream attempt limit refused this request before model dispatch.';
+const SINGLE_ATTEMPT_CODE_RE = /^vcp_single_attempt_[a-z0-9_]{1,48}$/;
+
+class VcpSingleAttemptRefusal extends Error {
+  constructor(code) {
+    const fixed = typeof code === 'string' && SINGLE_ATTEMPT_CODE_RE.test(code) ? code : 'vcp_single_attempt_control_invalid';
+    super(fixed);
+    this.name = 'VcpSingleAttemptRefusal';
+    this.code = fixed;
+    this.receiptCode = fixed;
+    this.status = 400;
+  }
+}
+
+function respondVcpSingleAttemptRefusal(res, refusal) {
+  if (!res || typeof res.json !== 'function' || typeof res.setHeader !== 'function') return false;
+  if (res.headersSent || res.writableEnded || res.destroyed) return false;
+  const status = refusal && refusal.status ? refusal.status : 400;
+  res.status(status).json({
+    error: { type: 'upstream_error', status, code: refusal && refusal.code ? refusal.code : 'vcp_single_attempt_control_invalid', message: SINGLE_ATTEMPT_REFUSAL_MESSAGE }
+  });
+  return true;
+}
+
+function refuseVcpSingleAttempt(res, binding, code) {
+  const refusal = new VcpSingleAttemptRefusal(code);
+  if (binding && binding.active === true) {
+    refuseVcpToolForbiddenReceipt(res, binding, refusal.receiptCode);
+  }
+  return refusal;
+}
+
+function readSingleAttemptControlHeader(req) {
+  if (!req || typeof req.headers !== 'object' || req.headers === null || Array.isArray(req.headers)) {
+    return { present: false, ambiguous: false, value: null };
+  }
+  let present = false;
+  let ambiguous = false;
+  let value = null;
+  for (const [name, entry] of Object.entries(req.headers)) {
+    if (String(name).toLowerCase() !== SINGLE_ATTEMPT_HEADER) continue;
+    if (present) { ambiguous = true; break; }
+    present = true;
+    value = entry;
+  }
+  return { present, ambiguous, value };
+}
+
+function createSingleAttemptBudget() {
+  let consumed = false;
+  return {
+    consume() {
+      if (consumed) throw new VcpSingleAttemptRefusal('vcp_single_attempt_exhausted');
+      consumed = true;
+    }
+  };
+}
+
+function prepareRequestControlGate(req, res, originalBody, observedFetchWithRetry) {
+  const vcpToolForbiddenReceipt = beginVcpToolForbiddenReceipt(req, originalBody);
+  if (vcpToolForbiddenReceipt !== null && vcpToolForbiddenReceipt.valid !== true) {
+    const refusal = refuseVcpToolForbiddenReceipt(res, vcpToolForbiddenReceipt, vcpToolForbiddenReceipt.code || 'control_invalid');
+    respondVcpToolForbiddenRefusal(res, refusal);
+    return { handled: true, vcpToolForbiddenReceipt, singleAttemptBudget: null, requestFetchWithRetry: observedFetchWithRetry };
+  }
+  const singleAttemptControl = readSingleAttemptControlHeader(req);
+  let singleAttemptBudget = null;
+  if (singleAttemptControl.present) {
+    const singleAttemptControlCode = singleAttemptControl.ambiguous ? 'vcp_single_attempt_control_ambiguous'
+      : typeof singleAttemptControl.value !== 'string' ? 'vcp_single_attempt_control_type'
+      : singleAttemptControl.value !== '1' ? 'vcp_single_attempt_control_value'
+      : null;
+    if (singleAttemptControlCode !== null) {
+      respondVcpSingleAttemptRefusal(res, refuseVcpSingleAttempt(res, vcpToolForbiddenReceipt, singleAttemptControlCode));
+      return { handled: true, vcpToolForbiddenReceipt, singleAttemptBudget: null, requestFetchWithRetry: observedFetchWithRetry };
+    }
+    if (vcpToolForbiddenReceipt === null || vcpToolForbiddenReceipt.valid !== true) {
+      respondVcpSingleAttemptRefusal(res, refuseVcpSingleAttempt(res, vcpToolForbiddenReceipt, 'vcp_single_attempt_requires_tfr'));
+      return { handled: true, vcpToolForbiddenReceipt, singleAttemptBudget: null, requestFetchWithRetry: observedFetchWithRetry };
+    }
+    singleAttemptBudget = createSingleAttemptBudget();
+  }
+  const requestFetchWithRetry = singleAttemptBudget === null
+    ? observedFetchWithRetry
+    : (url, options, retryOptions = {}) => observedFetchWithRetry(url, options, {
+      ...retryOptions,
+      retries: 1,
+      modelFallbackCandidates: null,
+      attemptBudget: singleAttemptBudget,
+      redirect: 'error'
+    });
+  return { handled: false, vcpToolForbiddenReceipt, singleAttemptBudget, requestFetchWithRetry };
+}
+
+function handleRequestControlError(res, error, vcpToolForbiddenReceipt) {
+  if (error instanceof VcpToolForbiddenRefusal) {
+    respondVcpToolForbiddenRefusal(res, error);
+    return true;
+  }
+  if (error instanceof VcpSingleAttemptRefusal) {
+    refuseVcpSingleAttempt(res, vcpToolForbiddenReceipt, error.code);
+    respondVcpSingleAttemptRefusal(res, error);
+    return true;
+  }
+  return false;
+}
+
 module.exports = {
   RECEIPT_VERSION,
   CONTROL_HEADER,
   RECEIPT_HEADER,
   PRODUCER_ID,
   MAX_HEADER_CHARS,
+  SINGLE_ATTEMPT_HEADER,
   sha256,
   stableStringify,
   canonicalMessagesDigest,
   beginVcpToolForbiddenReceipt,
   buildReceiptValue,
-  emitVcpToolForbiddenReceipt
+  emitVcpToolForbiddenReceipt,
+  VcpToolForbiddenRefusal,
+  respondVcpToolForbiddenRefusal,
+  refuseVcpToolForbiddenReceipt,
+  VcpSingleAttemptRefusal,
+  respondVcpSingleAttemptRefusal,
+  refuseVcpSingleAttempt,
+  readSingleAttemptControlHeader,
+  createSingleAttemptBudget,
+  prepareRequestControlGate,
+  handleRequestControlError
 };
