@@ -5,6 +5,12 @@ const EOPEN = '\u300c始ESCAPE\u300d', ECLOSE = '\u300c末ESCAPE\u300d';
 const forbidden = new Set(['__proto__', 'prototype', 'constructor']);
 const H = /[ \t]/, W = /[ \t\r\n]/;
 
+function literalBreakLen(text, i) {
+    if (text.startsWith('\\n', i)) return 2;
+    if (text.startsWith('\\r\\n', i)) return 4;
+    return 0;
+}
+
 // Offline candidate, not a replacement for parse() or the output guard.
 // Only canonical field delimiters are admitted; language in values is opaque.
 function strictFields(text) {
@@ -12,7 +18,19 @@ function strictFields(text) {
     const field = /([A-Za-z_][A-Za-z0-9_]{0,63})[ \t]*:[ \t]*/y;
     const seen = new Set(), edits = [], keys = [];
     let i = 0;
-    while (i < text.length && W.test(text[i])) i++;
+    let headRealBreak = false;
+    while (i < text.length && W.test(text[i])) {
+        if (text[i] === '\r' || text[i] === '\n') headRealBreak = true;
+        i++;
+    }
+    const leading = literalBreakLen(text, i);
+    if (leading) {
+        if (headRealBreak) return null;
+        edits.push([i, leading]);
+        i += leading;
+        while (i < text.length && H.test(text[i])) i++;
+        if (i === text.length) return null;
+    }
     while (i < text.length) {
         field.lastIndex = i;
         const m = field.exec(text);
@@ -30,20 +48,32 @@ function strictFields(text) {
         if (i === text.length) break;
         const boundary = i;
         while (i < text.length && H.test(text[i])) i++;
-        if (text[i] === ',') i++;
-        while (i < text.length && W.test(text[i])) i++;
+        let hadComma = false;
+        if (text[i] === ',') { hadComma = true; i++; }
+        let hadRealBreak = false;
+        while (i < text.length && W.test(text[i])) {
+            if (text[i] === '\r' || text[i] === '\n') hadRealBreak = true;
+            i++;
+        }
         if (i === text.length) break;
-        if (text.startsWith('\\n', i)) {
-            edits.push(i); i += 2;
+        const brk = literalBreakLen(text, i);
+        if (brk) {
+            if (hadRealBreak) return null;
+            edits.push([i, brk]);
+            i += brk;
             while (i < text.length && H.test(text[i])) i++;
-            if (i === text.length) return null;
+            if (i === text.length) {
+                // Comma + literal newline at block end may indicate a truncated field; stay rejected.
+                if (hadComma) return null;
+                break;
+            }
         } else if (i === boundary) return null;
         // The next iteration must consume a whole field, not just a plausible key.
     }
     if (!keys.length) return null;
     const parts = [];
     let start = 0;
-    for (const pos of edits) { parts.push(text.slice(start,pos), '\n'); start=pos+2; }
+    for (const [pos, len] of edits) { parts.push(text.slice(start, pos), '\n'); start = pos + len; }
     parts.push(text.slice(start));
     const normalized = parts.join('');
     const scanned = Parser._scanFields(normalized);

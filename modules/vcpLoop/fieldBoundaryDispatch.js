@@ -8,19 +8,32 @@ const NOTICE = '\n[VCP 工具格式错误：字段分隔不明确，本批未执
 const legacy = Object.freeze({ kind:'legacy' });
 const invalid = Object.freeze({ kind:'invalid', status:Object.freeze({code:STATUS,reason:'ambiguous_field_boundary'}) });
 
-// Examine only the bytes AFTER canonical, closed value spans; a literal in a
-// path, script, or protected payload is not itself evidence of a malformed key.
+const ESC_BREAK = /\\+(?:r\\+n|n|t)/y;
+
+function hasEscBreakAfter(body, from, allowComma) {
+    let p = from;
+    if (allowComma) {
+        while (p < body.length && (body[p] === ' ' || body[p] === '\t')) p++;
+        if (body[p] === ',') p++;
+    }
+    while (p < body.length && (body[p] === ' ' || body[p] === '\t' || body[p] === '\r' || body[p] === '\n')) p++;
+    ESC_BREAK.lastIndex = p;
+    return ESC_BREAK.test(body);
+}
+
+// Examine only the block head before the first key and the bytes AFTER canonical,
+// closed value spans; a literal inside a path, script, or protected payload is never
+// treated as a malformed field boundary.
 function hasBoundary(body) {
+    if (hasEscBreakAfter(body, 0, false)) return true;
     const starts = /\u300c始(ESCAPE)?\u300d/g;
-    const sep = /[ \t]*,?[ \t\r\n]*\\n/y;
     let m;
     while ((m=starts.exec(body))) {
         const end = m[1] ? '\u300c末ESCAPE\u300d' : '\u300c末\u300d';
         const at=body.indexOf(end,starts.lastIndex);
         if(at<0) break;
         starts.lastIndex=at+end.length;
-        sep.lastIndex=starts.lastIndex;
-        if(sep.test(body))return true;
+        if(hasEscBreakAfter(body,starts.lastIndex,true))return true;
     }
     return false;
 }
@@ -29,7 +42,7 @@ function hasBoundary(body) {
 // tool output, or historical messages. Keep legacy behavior unless the targeted
 // separator is found. One damaged block cannot release a valid sibling.
 function inspectFieldBoundaryTurn(executionText) {
-    if(typeof executionText!=='string'||!executionText.includes('\\n'))return legacy;
+    if(typeof executionText!=='string'||!executionText.includes('\\'))return legacy;
     const text=P.maskNextPromptRegions(P.stripReasoningBlocks(executionText));
     let offset=0, count=0, suspect=false, incomplete=false;
     const blocks=[];
@@ -43,8 +56,9 @@ function inspectFieldBoundaryTurn(executionText) {
             break;
         }
         count++;
-        if(count<=64)blocks.push(b.blockContent);
-        suspect ||= hasBoundary(b.blockContent);
+        const rawBody=text.slice(m.index+m.marker.length,b.endIndex);
+        if(count<=64)blocks.push(rawBody);
+        suspect ||= hasBoundary(rawBody);
         offset=b.nextOffset;
     }
     if(!suspect)return legacy;
