@@ -211,7 +211,7 @@ test('real antigravity-bridge mapRequest rejects unprojected hosted FC history a
         t.skip('antigravity-bridge request.mjs not present on this host');
         return;
     }
-    const { mapRequest } = await import(pathToFileURL(bridgeRequestPath).href);
+    const { mapRequest, parsePromptEnvelope, ENVELOPE_FORMAT } = await import(pathToFileURL(bridgeRequestPath).href);
     const rawBody = {
         model: 'agy-gemini-4-argon-high',
         stream: true,
@@ -234,8 +234,10 @@ test('real antigravity-bridge mapRequest rejects unprojected hosted FC history a
         });
         assert.equal(mapped.model, 'gemini-4-argon-high');
         assert.equal(mapped.responseModel, 'agy-gemini-4-argon-high');
-        const envelope = JSON.parse(mapped.prompt);
-        assert.equal(envelope.envelope, 'vcp-antigravity-v1');
+        const envelope = typeof parsePromptEnvelope === 'function'
+            ? parsePromptEnvelope(mapped.prompt)
+            : JSON.parse(mapped.prompt);
+        assert.equal(envelope.envelope, ENVELOPE_FORMAT || 'vcp-antigravity-v1');
         assert.equal(envelope.messages.some(m => m.role === 'tool'), false);
     }
 });

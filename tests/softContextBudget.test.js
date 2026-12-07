@@ -158,9 +158,16 @@ function firstSend({ count = 100000, fail = false, extension = identity() } = {}
   const captured = [];
   const warnings = [];
   const originalBody = Object.freeze({ model: 'fixture-model', messages, stream: true });
+  const contextBudget = require('../modules/contextBudget');
   const sandbox = {
     originalBody, willStreamResponse: true,
     projectToolBatchForUpstream: require('../modules/toolResultBatch').projectToolBatchForUpstream,
+    isolateNativeToolsForUpstream: require('../modules/nativeToolIsolation').isolateNativeToolsForUpstream,
+    escapeAgyNulText: body => body,
+    contextBudget,
+    budgetGuard: contextBudget.createBudgetGuard({ limit: null, model: 'fixture-model', mode: 'off' }),
+    DEBUG_MODE: false,
+    throwIfRequestAborted() {},
     finalContextStore: { setLastFinalContext(body, metadata) {
       captured.push({ body: JSON.parse(JSON.stringify(body)), metadata });
       if (fail) throw new Error('fixture count failure');

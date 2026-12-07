@@ -69,28 +69,39 @@ test('distributed tool reconnect takeover replaces stale serverId without affect
         assert.equal(pluginManager.plugins.get(distName).serverId, oldServerId);
         assert.equal(pluginManager.plugins.get(distName).displayName, '[云端] 42');
 
-        // Reconnect arrives before stale zombie closes
+        // Reconnect arrives before stale zombie closes: multi-provider coexistence retains both providers
         pluginManager.registerDistributedTools(newServerId, [newManifest]);
 
-        const reassigned = pluginManager.plugins.get(distName);
-        assert.equal(reassigned.serverId, newServerId);
-        assert.notEqual(reassigned, newManifest);
-        assert.equal(reassigned.entryPoint, newManifest.entryPoint);
-        assert.equal(reassigned.displayName, '[云端] Mac Codex');
+        const activeDuringCoexist = pluginManager.plugins.get(distName);
+        assert.equal(activeDuringCoexist.serverId, oldServerId);
+        assert.deepEqual(activeDuringCoexist.providerServerIds, [oldServerId, newServerId]);
+        const newProviderEntry = pluginManager.distributedToolProviders.get(distName)?.get(newServerId);
+        assert.ok(newProviderEntry);
+        assert.notEqual(newProviderEntry, newManifest);
+        assert.equal(newProviderEntry.entryPoint, newManifest.entryPoint);
+        assert.equal(newProviderEntry.displayName, '[云端] Mac Codex');
         assert.deepEqual(oldManifest, makeDistributedManifest(distName, 42));
         assert.deepEqual(newManifest, makeDistributedManifest(distName, '[云端] Mac Codex'));
 
-        // Stale zombie later disconnects and unregisters its serverId
+        // Stale zombie later disconnects and logical manifest fails over to the active replacement server
         pluginManager.unregisterAllDistributedTools(oldServerId);
 
-        assert.equal(pluginManager.plugins.get(distName), reassigned);
+        const reassigned = pluginManager.plugins.get(distName);
+        assert.equal(pluginManager.plugins.get(localName), localManifest);
+        assert.equal(reassigned.serverId, newServerId);
+        assert.deepEqual(reassigned.providerServerIds, [newServerId]);
+        assert.notEqual(reassigned, newManifest);
+        assert.equal(reassigned.entryPoint, newManifest.entryPoint);
+        assert.equal(reassigned.displayName, '[云端] Mac Codex');
 
         // Active server disconnects cleanly
         pluginManager.unregisterAllDistributedTools(newServerId);
         assert.equal(pluginManager.plugins.has(distName), false);
+        assert.equal(pluginManager.distributedToolProviders.has(distName), false);
     } finally {
         pluginManager.plugins.delete(localName);
         pluginManager.plugins.delete(distName);
+        pluginManager.distributedToolProviders.delete(distName);
         pluginManager.buildVCPDescription = originalBuildDesc;
         pluginManager._scheduleJevRegistryRebuild = originalScheduleJev;
     }

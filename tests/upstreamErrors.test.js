@@ -29,7 +29,13 @@ function load(relative, mocks = {}, globals = {}) {
         'modules/vcpLoop/modelOutputGuard.js',
         'modules/nativeToolIsolation.js',
         'modules/vcpLoop/handoffGate.js',
-        'modules/toolResultBatch.js'
+        'modules/toolResultBatch.js',
+        'modules/contextBudget.js',
+        'modules/agentDelegationBudget.js',
+        'modules/nativeToolDebug.js',
+        'modules/vcpLoop/fieldBoundaryDispatch.js',
+        'modules/streamUsageOption.js',
+        'modules/nativeToolLoop.js'
       ]);
       if (id.startsWith('./') || id.startsWith('../')) {
         const resolved = path.resolve(path.dirname(filename), id);
@@ -51,7 +57,7 @@ function response(status = 500, code = 'sensitive_words_detected') {
   };
 }
 const chatMocks = {
-  './messageProcessor.js': {}, '../vcpInfoHandler.js': {}, './contextManager.js': {},
+  './messageProcessor.js': {}, '../vcpInfoHandler.js': {}, './contextManager.js': { isPruningEnabled: () => false },
   './roleDivider.js': {}, './finalContextStore.js': {}, './softContextBudget.js': {},
   './multiModalConfigStore.js': null, './captchaDecoder': {},
   './vcpLoop/toolCallParser': {}, './vcpLoop/toolExecutor': class {},
@@ -96,11 +102,12 @@ function fixture(kind = 'normal', stream = true, retryFetch, globals = {}) {
     }
   };
   const mocks = { '../../vcpInfoHandler.js': {}, '../roleDivider.js': {},
+    '../finalContextStore.js': { recordUpstreamUsage() {} },
     '../vcpLoop/rollKeeper': { createRollKeeper: () => ({ evaluate: () => null, record() {}, reset() {} }) },
     '../vcpLoop/toolPayloadTruncator.js': { truncateToolPayload: x => x } };
   const Handler = load('modules/handlers/' + (stream ? 'streamHandler' : 'nonStreamHandler') + '.js', mocks, globals);
   const first = response(200);
-  const json = JSON.stringify({ choices: [{ message: { content } }] });
+  const json = JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }] });
   first.arrayBuffer = async () => Buffer.from(json);
   const sse = Buffer.from('data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\ndata: [DONE]\n\n');
   first.body = Readable.from(Array.from(sse, byte => Buffer.from([byte])));
