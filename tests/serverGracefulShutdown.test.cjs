@@ -13,7 +13,7 @@ function section(start, end) {
     assert.ok(a >= 0 && b > a, 'production function anchors must exist');
     return source.slice(a, b);
 }
-const functions = section('function destroyIdleSockets()', '// 新增：定时清理 activeRequests') +
+const functions = section('function destroyIdleSockets()', '// 定时清理 activeRequests') +
     section('async function gracefulShutdown(', "process.on('SIGINT'");
 
 async function scenario(mode, repeated = false) {
@@ -66,7 +66,7 @@ async function scenario(mode, repeated = false) {
             warn: (...args) => logs.push(args.join(' ')),
             error: (...args) => logs.push(args.join(' '))
         },
-        process: { exit(code) { exits.push(code); resolveExit(); } },
+        process: { env: {}, exit(code) { exits.push(code); resolveExit(); } },
         SERVER_LIFECYCLE: { RUNNING: 'running', DRAINING: 'draining', SHUTTING_DOWN: 'shutdown', EXITING: 'exiting' },
         serverLifecycleState: 'running', shutdownPromise: null, shutdownStartedAt: null,
         shutdownReason: null, lastShutdownExitCode: 0, forceShutdownTimer: null,

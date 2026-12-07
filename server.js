@@ -1752,11 +1752,26 @@ async function gracefulShutdown(exitCode = 0, reason = 'signal') {
             // HTTP requests have had their grace period and WebSocket shutdown has
             // completed. Retire remaining non-chat streams/keep-alive sockets now;
             // otherwise they can prevent plugin cleanup (including final checkpoints).
+            // Node 22 sets socket.closed = true synchronously inside socket.destroy()
+            // before the 'close' event propagates to http.ServerResponse. Wait for the
+            // actual close event (which deletes the socket from trackedSockets) with a
+            // bounded fallback timer so plugin teardown never races live HTTP responses.
             const socketClosures = [...trackedSockets].map(socket => {
-                if (socket.closed) return Promise.resolve();
+                if (typeof socket?.once !== 'function') return Promise.resolve();
                 return new Promise(resolve => {
-                    socket.once('close', resolve);
+                    let settled = false;
+                    const done = () => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timer);
+                        socket.removeListener?.('close', done);
+                        resolve();
+                    };
+                    const timer = setTimeout(done, 2000);
+                    if (typeof timer.unref === 'function') timer.unref();
+                    socket.once('close', done);
                     if (!socket.destroyed) socket.destroy();
+                    if (!trackedSockets.has(socket)) done();
                 });
             });
             server?.closeAllConnections?.();
