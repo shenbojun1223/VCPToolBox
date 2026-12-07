@@ -19,21 +19,60 @@ function normalizeBoolean(value) {
   return undefined;
 }
 
-function buildQuery(args) {
+const ALL_CALLERS_TOKENS = new Set(['all', '*']);
+
+function firstNonEmptyString(values) {
+  for (const value of values) {
+    if (value === undefined || value === null) continue;
+    const trimmed = String(value).trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
+function isDetailRequested(args = {}) {
+  if (normalizeBoolean(args.detail) === true) return true;
+  return String(args.mode || '').trim().toLowerCase() === 'detail';
+}
+
+function resolveCallerSignature(args = {}, { hasExactId = false } = {}) {
+  const explicit = firstNonEmptyString([
+    args.callerSignature,
+    args.caller_signature,
+    args.caller
+  ]);
+  if (explicit !== undefined) {
+    return ALL_CALLERS_TOKENS.has(explicit.toLowerCase()) ? undefined : explicit;
+  }
+
+  if (hasExactId) {
+    return undefined;
+  }
+
+  const implicit = firstNonEmptyString([args.maid, args.valet]);
+  if (implicit !== undefined) {
+    return ALL_CALLERS_TOKENS.has(implicit.toLowerCase()) ? undefined : implicit;
+  }
+
+  return undefined;
+}
+
+function buildQuery(args = {}) {
+  const id = firstNonEmptyString([args.id, args.recordId, args.record_id]);
   return {
-    id: args.id || args.recordId || args.record_id,
-    toolName: args.targetTool || args.toolName || args.tool_name || args.tool,
-    callerSignature: args.callerSignature || args.caller || args.maid || args.valet,
-    callerType: args.callerType || args.caller_type,
-    status: args.status,
+    id,
+    toolName: firstNonEmptyString([args.targetTool, args.toolName, args.tool_name, args.tool]),
+    callerSignature: resolveCallerSignature(args, { hasExactId: Boolean(id) }),
+    callerType: firstNonEmptyString([args.callerType, args.caller_type]),
+    status: firstNonEmptyString([args.status]),
     success: normalizeBoolean(args.success),
-    from: args.from || args.startTime || args.start_time || args.startedAfter,
-    to: args.to || args.endTime || args.end_time || args.startedBefore,
-    search: args.search || args.keyword || args.q,
+    from: firstNonEmptyString([args.from, args.startTime, args.start_time, args.startedAfter]),
+    to: firstNonEmptyString([args.to, args.endTime, args.end_time, args.startedBefore]),
+    search: firstNonEmptyString([args.search, args.keyword, args.q]),
     limit: args.limit,
     offset: args.offset,
     order: args.order,
-    detail: args.detail === true || String(args.detail || '').toLowerCase() === 'true'
+    detail: isDetailRequested(args)
   };
 }
 
@@ -75,8 +114,8 @@ async function main() {
     const args = parseInput(chunks.join(''));
     runStoreOperationQuietly(() => toolCallRecordStore.initialize());
 
-    const id = args.id || args.recordId || args.record_id;
-    if (id && (args.mode === 'detail' || args.detail === true || args.detail === 'true')) {
+    const id = firstNonEmptyString([args.id, args.recordId, args.record_id]);
+    if (id && isDetailRequested(args)) {
       const record = runStoreOperationQuietly(() => toolCallRecordStore.getRecordById(id));
       if (!record) {
         console.log(JSON.stringify({
@@ -156,4 +195,19 @@ async function main() {
   }
 }
 
-main();
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  ALL_CALLERS_TOKENS,
+  parseInput,
+  normalizeBoolean,
+  firstNonEmptyString,
+  isDetailRequested,
+  resolveCallerSignature,
+  buildQuery,
+  wantsJsonOutput,
+  buildFormatterOptions,
+  main
+};
