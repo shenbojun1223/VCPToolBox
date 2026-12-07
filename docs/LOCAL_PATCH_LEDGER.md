@@ -215,25 +215,34 @@
 
 ---
 
-## 五、退役记录与待主人审阅项
+## 五、退役记录与现存非侵入说明
 
-### 已退役（2026-12-07 获授权备份后移除）
-- **`AICodeWorker` 魔改与 `WorkerPanel`（`AICodeWorkerMonitor` + `WebSocketServer.js` 面板钩子）**
-  - 原因：代码施工主力已全面迁移至 `ServerProjectForge` + `ProjectForge`；`AICodeWorker` 自 2026-10-29 起零真实派单，黑匣子记录全为面板轮询；后台遗留 8 个 10 月僵尸进程及 17.2GB 旧工作区。
-  - 备份位置：`C:\VCP\Backups\aicodeworker-retirement-20261207\` + Git 永久归档标签 `archive/aicodeworker-workerpanel-20261207`。
-  - 处置动作：`Plugin/AICodeWorker/` 还原为 `upstream/main` 官方原版；移除 `Plugin/AICodeWorkerMonitor/`；移除 `WebSocketServer.js` 中 4 处 `WorkerPanel` 钩子；摘除 7 个锁定 `vcp/aicw/*` worktree。
+### 已退役（2026-12-07 获主人授权执行）
 
-### 待主人审阅（暂未删除，保持原状）
-1. **`GravityStub`（引力上下文实验 + Embedding 溯源元数据链路）**
-   - 现状：`VCP_GRAVITY_ENABLED=false`，`SHADOW=true`，线上 `ServerLog` 累计 333 次 100% `skipped (anchor-cache-unavailable)`；2026-09-08 后停更。
-   - 维护税：占 `RAGDiaryPlugin.js` 约 76% 定制代码，且是 `EmbeddingUtils.js`、`EmbeddingService.js`、`CacheManager.js`、`ContextBridge.js` 4 个官方文件差异的唯一消费者，外加两份 Handler 各 3–4 处挂点与 69 个跟踪实验文件。
-   - 决策待定：备份归档后退役，或保留供后续重启研发。
-2. **`OneRing MemoV2`（独立影子架构实验）**
-   - 现状：独立影子实现，生产 V1 链路零引用，含 26 个受跟踪文件与 174 个 8 月实验快照。
-   - 决策待定：与上游几乎零冲突，按是否打算继续开发决定归档或保留。
-3. **纯噪声清理项（待确认）**
-   - 6 个误提交副本/临时测试文件：`Plugin/CodexNativeBridge/bridgeServer(1).js`、`modules/vcpLoop/gravityStub(1).js`、`scripts/gravity-task-residual-check-20260908(1).cjs`、`_wire15_verify.js`、`inspect_onering_weiming.js`、`test_exec_deepseek.js`。
-   - `dailynote/` 差异：42 份官方示例日记的 `Tag:` 差异 + `dailynote/希夷星池簇/` 716 个脱轨跟踪差异。
+1. **`AICodeWorker` 魔改与 `WorkerPanel`（服务端 + 客户端同步退役）**
+   - **原因**：代码施工主力已全面迁移至 `ServerProjectForge` + `ProjectForge`；`AICodeWorker` 自 2026-10-29 起零真实派单，黑匣子 62 条记录全为面板 `listJobs` 轮询；后台遗留 8 个 10 月僵尸进程及 15.32 GB 旧作业目录。
+   - **备份位置**：`C:\VCP\Backups\aicodeworker-retirement-20261207\` + Git 永久归档标签 `archive/aicodeworker-workerpanel-20261207`。
+   - **服务端处置**：`Plugin/AICodeWorker/` 还原为 `upstream/main` 官方原版；移除 `Plugin/AICodeWorkerMonitor/`；移除 `WebSocketServer.js` 中 4 处 `WorkerPanel` 钩子；摘除 7 个锁定 `vcp/aicw/*` worktree；清理 `Plugin/AICodeWorker/jobs/`（释放约 15.32 GB）。
+   - **客户端处置（`D:\VCP\VCPChat`）**：同步移除 `WorkerPanelClient` / `AICodeWorkerStore` / `AICodeWorkerDrawer` / `AICodeWorkerTabView` / `preloads/api/workerPanel.js` / 2 份 CSS / 5 份专属测试，以及 `main.js`、`main.html`、`next-shell-controller.js`、`global-settings-manager.js`、`mainChatSettingsPresentationOwner.js` 中的连接与挂载入口（回滚标签 `backup/pre-workerpanel-retirement-20261207`）。
+
+2. **`GravityStub`（引力上下文实验 + Embedding 溯源元数据链路）**
+   - **原因**：`VCP_GRAVITY_ENABLED=false`，线上 `ServerLog` 累计 333 次 100% `skipped (anchor-cache-unavailable)`，2026-09-08 后停更；占 `RAGDiaryPlugin.js` 约 76% 定制代码，且是 `EmbeddingUtils.js`、`EmbeddingService.js`、`CacheManager.js`、`ContextBridge.js` 溯源差异的唯一消费者。
+   - **处置（主人批准直接退役、不另做物理备份；Git 历史留有标签 `backup/pre-gravity-memov2-retirement-20261207`）**：
+     - 移除 74 个受跟踪实验文件（5 份 docs、14 份 `modules/vcpLoop/*gravity*` 含 `safeGravityProjection.js`、31 份 `scripts/*gravity*`、19 份 `tests/gravity*.test.js`、5 份 Embedding 溯源测试）及磁盘 10 个 `.bak*` 与 5 处实验输出目录；
+     - `EmbeddingUtils.js`、`Plugin/RAGDiaryPlugin/CacheManager.js`、`Plugin/RAGDiaryPlugin/EmbeddingService.js` 完整回归 `upstream/main`（与上游差异归零）；
+     - 摘除 `Plugin/RAGDiaryPlugin/ContextBridge.js` 的 `getEmbeddingRecordFromCache`（保留 `RIVERMEMO_FALLBACK_DISALLOWED` 校验）、`RAGDiaryPlugin.js` 的 `onGravityVectors` 挂点及 `streamHandler.js` / `nonStreamHandler.js` 的 `gravityReceiver` 与 `safeGravityProjection` 挂点；清理 `config.env` 中 `VCP_GRAVITY_*` 三行。
+
+3. **`OneRing MemoV2`（独立影子架构实验）**
+   - **原因**：独立影子实现，生产 V1 链路（`OneRing.js` / `OneRingMemo.js`）零引用，2026-08 后停更。
+   - **处置（主人批准直接退役、不另做物理备份）**：移除 26 个受跟踪文件（`Plugin/OneRing/lib/*`、`OneRingMemoV2.js`、`README-MEMO-V2.md`、`scripts/memo-v2*`、`tests/memo-v2*`）及磁盘残留 `Plugin/OneRing/{memo-v2,_migration_backups,tmp}`；生产 V1 数据目录 `Plugin/OneRing/{memo,data}` 完整不动。
+
+4. **6 个误提交副本/临时脚本与行尾假噪声清零**
+   - 移除 `modules/vcpLoop/gravityStub(1).js`、`scripts/gravity-task-residual-check-20260908(1).cjs`、`Plugin/CodexNativeBridge/bridgeServer(1).js`、`_wire15_verify.js`、`inspect_onering_weiming.js`、`test_exec_deepseek.js`。
+   - 补齐 `Plugin/ContextFoldingV2/config.env.example` 行尾对齐上游，服务端非日记目录的纯行尾假 diff 已清零（0 文件）。
+
+### 现存非侵入说明（不改写磁盘日记）
+- **`dailynote/希夷星池簇/`（716 个官方元思考 V3 星卡）**：磁盘文件与 `upstream/main` 逐字节一致（716/716），仅因历史未入索引表现为删除噪声；已按现盘原样补入索引对齐上游（零磁盘改写）。
+- **`dailynote/` 42 份官方示例/元思考簇文件**：仅含本地追加的 `Tag:` 行且上游近 60 天零冲突；为避免触发知识库重算及丢失元思考标签，保持原样不改写。
 
 ---
 
