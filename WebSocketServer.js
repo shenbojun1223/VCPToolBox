@@ -186,7 +186,6 @@ function initialize(httpServer, config) {
         const chromeControlPathRegex = /^\/vcp-chrome-control\/VCP_Key=(.+)$/;
         const chromeObserverPathRegex = /^\/vcp-chrome-observer\/VCP_Key=(.+)$/;
         const adminPanelPathRegex = /^\/vcp-admin-panel\/VCP_Key=(.+)$/; // 新增
-        const workerPanelPathRegex = /^\/vcp-worker-panel\/VCP_Key=(.+)$/; // 新增：AICodeWorker 任务面板
 
         const vcpMatch = pathname.match(vcpLogPathRegex);
         const vcpInfoMatch = pathname.match(vcpInfoPathRegex); // 新增匹配
@@ -194,7 +193,6 @@ function initialize(httpServer, config) {
         const chromeControlMatch = pathname.match(chromeControlPathRegex);
         const chromeObserverMatch = pathname.match(chromeObserverPathRegex);
         const adminPanelMatch = pathname.match(adminPanelPathRegex); // 新增
-        const workerPanelMatch = pathname.match(workerPanelPathRegex); // 新增
 
         let isAuthenticated = false;
         let clientType = null;
@@ -224,12 +222,6 @@ function initialize(httpServer, config) {
             clientType = 'AdminPanel';
             connectionKey = adminPanelMatch[1];
             writeLog(`Admin Panel client attempting to connect.`);
-        } else if (workerPanelMatch && workerPanelMatch[1]) {
-            // WorkerPanel 落入通用 clients Map，复用 broadcast(data, 'WorkerPanel') 过滤，
-            // 不新增独立 Map 或广播函数。
-            clientType = 'WorkerPanel';
-            connectionKey = workerPanelMatch[1];
-            writeLog(`Worker Panel client attempting to connect.`);
         } else {
             writeLog(`WebSocket upgrade request for unhandled path: ${pathname}. Ignoring.`);
             socket.destroy();
@@ -387,165 +379,6 @@ function initialize(httpServer, config) {
                 if (serverConfig.debugMode) {
                     console.log(`[WebSocketServer] Received message from ${ws.clientId} (${ws.clientType}): ${messageString.substring(0, 300)}...`);
                 }
-                if (ws.clientType === 'WorkerPanel') {
-                    if (parsedMessage.type === 'heartbeat') {
-                        ws.send(JSON.stringify({
-                            type: 'heartbeat_ack',
-                            timestamp: Date.now()
-                        }));
-                    } else if (parsedMessage.type === 'worker_panel_snapshot_request') {
-                        const monitorModule = pluginManager && typeof pluginManager.getServiceModule === 'function'
-                            ? pluginManager.getServiceModule('AICodeWorkerMonitor')
-                            : null;
-                        if (!monitorModule || typeof monitorModule.sendSnapshot !== 'function') {
-                            ws.send(JSON.stringify({
-                                type: 'job_status_snapshot',
-                                data: { jobs: [] },
-                                error: 'AICodeWorkerMonitor snapshot service unavailable.'
-                            }));
-                        } else if (!ws.workerPanelSnapshotPending) {
-                            ws.workerPanelSnapshotPending = true;
-                            Promise.resolve(monitorModule.sendSnapshot(ws, parsedMessage.limit))
-                                .catch(error => {
-                                    if (ws.readyState === WebSocket.OPEN) {
-                                        ws.send(JSON.stringify({
-                                            type: 'job_status_snapshot',
-                                            data: { jobs: [] },
-                                            error: 'WorkerPanel snapshot failed.'
-                                        }));
-                                    }
-                                    console.error('[WebSocketServer] WorkerPanel snapshot failed:', error.message);
-                                })
-                                .finally(() => {
-                                    ws.workerPanelSnapshotPending = false;
-                                });
-                        }
-                    } else if (parsedMessage.type === 'cancel_worker_job') {
-                        const jobId = typeof parsedMessage.jobId === 'string'
-                            ? parsedMessage.jobId.trim()
-                            : '';
-                        if (!/^job_[A-Za-z0-9_-]+$/.test(jobId)) {
-                            ws.send(JSON.stringify({
-                                type: 'worker_panel_action_result',
-                                data: {
-                                    action: 'cancel',
-                                    jobId,
-                                    success: false,
-                                    error: 'Invalid jobId.'
-                                }
-                            }));
-                        } else {
-                            Promise.resolve(pluginManager.processToolCall(
-                                'AICodeWorker',
-                                { command: 'cancel', jobId },
-                                ws.clientIp,
-                                'worker-panel'
-                            )).then(result => {
-                                if (ws.readyState === WebSocket.OPEN) {
-                                    ws.send(JSON.stringify({
-                                        type: 'worker_panel_action_result',
-                                        data: {
-                                            action: 'cancel',
-                                            jobId,
-                                            success: true,
-                                            result
-                                        }
-                                    }));
-                                }
-                            }).catch(error => {
-                                if (ws.readyState === WebSocket.OPEN) {
-                                    ws.send(JSON.stringify({
-                                        type: 'worker_panel_action_result',
-                                        data: {
-                                            action: 'cancel',
-                                            jobId,
-                                            success: false,
-                                            error: error.message
-                                        }
-                                    }));
-                                }
-                            });
-                        }
-                    } else if (parsedMessage.type === 'query_worker_job') {
-                        const jobId = typeof parsedMessage.jobId === 'string'
-                            ? parsedMessage.jobId.trim()
-                            : '';
-                        const traceMode = ['summary', 'events', 'raw'].includes(parsedMessage.traceMode)
-                            ? parsedMessage.traceMode
-                            : 'summary';
-                        if (!/^job_[A-Za-z0-9_-]+$/.test(jobId)) {
-                            ws.send(JSON.stringify({
-                                type: 'worker_panel_action_result',
-                                data: {
-                                    action: 'query',
-                                    jobId,
-                                    success: false,
-                                    error: 'Invalid jobId.'
-                                }
-                            }));
-                        } else {
-                            if (!ws.workerPanelQueryCache) ws.workerPanelQueryCache = new Map();
-                            const cacheKey = `${jobId}:${traceMode}`;
-                            const cached = ws.workerPanelQueryCache.get(cacheKey);
-                            const sendQueryResult = data => {
-                                if (ws.readyState === WebSocket.OPEN) {
-                                    ws.send(JSON.stringify({
-                                        type: 'worker_panel_action_result',
-                                        data
-                                    }));
-                                }
-                            };
-                            if (cached?.response && cached.expiresAt > Date.now()) {
-                                sendQueryResult(cached.response);
-                            } else if (cached?.promise) {
-                                cached.promise.then(sendQueryResult);
-                            } else {
-                                const queryPromise = Promise.resolve(pluginManager.processToolCall(
-                                    'AICodeWorker',
-                                    { command: 'query', jobId, wait: false, responseMode: 'full', traceMode },
-                                    ws.clientIp,
-                                    'worker-panel'
-                                )).then(result => {
-                                    const normalizedResult = result && result.result ? result.result : result;
-                                    const terminal = ['completed', 'failed', 'cancelled', 'timeout']
-                                        .includes(String(normalizedResult?.state || '').toLowerCase());
-                                    const response = {
-                                        action: 'query',
-                                        jobId,
-                                        traceMode,
-                                        success: true,
-                                        result: normalizedResult
-                                    };
-                                    ws.workerPanelQueryCache.set(cacheKey, {
-                                        response,
-                                        expiresAt: Date.now() + (terminal ? 60000 : 2000)
-                                    });
-                                    while (ws.workerPanelQueryCache.size > 100) {
-                                        ws.workerPanelQueryCache.delete(ws.workerPanelQueryCache.keys().next().value);
-                                    }
-                                    return response;
-                                }).catch(error => {
-                                    const response = {
-                                            action: 'query',
-                                            jobId,
-                                            traceMode,
-                                            success: false,
-                                            error: error.message
-                                    };
-                                    ws.workerPanelQueryCache.set(cacheKey, {
-                                        response,
-                                        expiresAt: Date.now() + 2000
-                                    });
-                                    return response;
-                                });
-                                ws.workerPanelQueryCache.set(cacheKey, { promise: queryPromise });
-                                queryPromise.then(sendQueryResult);
-                            }
-                        }
-                    }
-                    return;
-                }
-
                 if (ws.clientType === 'DistributedServer') {
                     module.exports.handleDistributedServerMessage(ws.serverId, parsedMessage);
                 } else if (ws.clientType === 'ChromeObserver') {

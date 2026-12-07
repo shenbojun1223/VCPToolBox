@@ -1,9 +1,9 @@
 {
   "manifestVersion": "1.0.0",
   "name": "AICodeWorker",
-  "version": "1.13.0",
+  "version": "1.7.0",
   "displayName": "AI 代码工程 Worker",
-  "description": "AICodeWorker — Codex代码任务调度；默认使用CommandCode DeepSeek Fast：deepseek-4.1-flash-commandcode (high，上游deepseek/deepseek-v4.1-flash-fast)；支持Luna及官方DeepSeek；Agent默认显式Standard；app-server总3/Write2，Worktree候选交付。",
+  "description": "AICodeWorker v1.5 — 规范化报告输出：三模式强制输出【读取文件清单】+【执行结果摘要】锚点，buildResult 精准提取，新增 fileReadList 字段。省 token 与工作质量双保证。",
   "author": "Local",
   "pluginType": "synchronous",
   "entryPoint": {
@@ -15,131 +15,99 @@
     "timeout": 660000
   },
   "configSchema": {
-    "ENABLE_OPENCODE": "boolean",
-    "ENABLE_MIMOCODE": "boolean",
-    "OPENCODE_BIN": "string",
-    "OPENCODE_BASE_URL": "string",
-    "OPENCODE_API_KEY": "string",
-    "OPENCODE_MODEL": "string",
-    "ALLOWED_PROJECT_ROOTS": "string",
-    "JOB_ROOT": "string",
-    "DEFAULT_TIMEOUT_SEC": "integer",
-    "MAX_TASK_CHARS": "integer",
-    "ALLOW_DANGEROUS_SKIP_PERMISSIONS": "boolean",
-    "REDACT_SECRETS": "boolean",
-    "PROJECT_CONTEXT": "string",
-    "FILE_SIZE_WARN_KB": "integer",
-    "MAX_CONCURRENT_JOBS": "integer",
-    "ENABLE_ANTIGRAVITY": "boolean",
-    "AGY_BIN": "string",
-    "AGY_MODEL": "string",
-    "AGY_PROXY": "string",
-    "ENABLE_CODEX": "boolean",
-    "ENABLE_CODEX_APP_SERVER_ANALYZE": "boolean",
-    "ENABLE_CODEX_APP_SERVER_PATCH": "boolean",
-    "ENABLE_CODEX_APP_SERVER_WRITE": "boolean",
-    "CODEX_APP_SERVER_WRITE_ALLOWED_PROJECT_ROOTS": "string",
-    "CODEX_APP_SERVER_WRITE_WORKSPACE_ROOT": "string",
-    "CODEX_BIN": "string",
-    "CODEX_MODEL": "string",
-    "CODEX_PROFILE": "string",
-    "DEFAULT_TRACE_MODE": "string",
-    "TRACE_MAX_EVENTS": "integer",
-    "TRACE_EVENT_TEXT_CHARS": "integer",
-    "TRACE_RAW_MAX_CHARS": "integer",
-    "CODEX_HOME": "string",
-    "CODEX_MODELS_CACHE": "string",
-    "CODEX_APP_SERVER_MAX_FRAME_BYTES": "integer",
-    "CODEX_APP_SERVER_IPC_MAX_FRAME_BYTES": "integer"
-  },
-  "configSchemaDescriptions": {
-    "ENABLE_OPENCODE": "是否启用 OpenCode Worker。",
-    "ENABLE_MIMOCODE": "预留开关：MimoCode Worker 暂未启用，应保持 false。",
-    "OPENCODE_BIN": "OpenCode 可执行文件路径。",
-    "OPENCODE_BASE_URL": "OpenCode 使用的 API 基础地址。",
-    "OPENCODE_API_KEY": "OpenCode 使用的 API 密钥。",
-    "OPENCODE_MODEL": "OpenCode 默认模型。",
-    "ALLOWED_PROJECT_ROOTS": "允许 Worker 访问的项目根目录列表。",
-    "JOB_ROOT": "任务输出目录，output、logs、patches 和 meta 均存于此。",
-    "DEFAULT_TIMEOUT_SEC": "单个任务的默认超时秒数。",
-    "MAX_TASK_CHARS": "任务书允许的最大字符数。",
-    "ALLOW_DANGEROUS_SKIP_PERMISSIONS": "兼容旧配置的失效字段，不再改变运行行为。",
-    "REDACT_SECRETS": "是否对任务输出中的敏感值进行脱敏。",
-    "PROJECT_CONTEXT": "自动注入每条任务书的项目上下文。",
-    "FILE_SIZE_WARN_KB": "触发大文件预检提醒的大小阈值（KB）。",
-    "MAX_CONCURRENT_JOBS": "仅 legacy Worker 共用的最大并发任务数（默认仍为 1）；Codex app-server analyze/patch/write 共享固定总额 3，write 固定最多 2，超额拒绝且不排队。",
-    "ENABLE_ANTIGRAVITY": "是否启用 Antigravity Worker。",
-    "AGY_BIN": "Antigravity 可执行文件路径。",
-    "AGY_MODEL": "Antigravity 默认模型；留空使用其登录配置。",
-    "AGY_PROXY": "Antigravity 连接 API 使用的代理地址。",
-    "ENABLE_CODEX": "是否启用 Codex CLI Worker。",
-    "ENABLE_CODEX_APP_SERVER_ANALYZE": "是否启用 Codex app-server analyze 路由；仅 worker=codex 且 mode=analyze 生效，默认关闭，第一版不支持附件。",
-    "ENABLE_CODEX_APP_SERVER_PATCH": "是否启用独立的 Codex app-server patch 路由；默认关闭，仅 worker=codex 且 mode=patch 生效，只生成并验证制品，不自动应用。",
-    "ENABLE_CODEX_APP_SERVER_WRITE": "是否启用 Codex app-server Worktree Write Preview；默认关闭，仅 worker=codex 且 mode=write 生效，关闭时保持 legacy。",
-    "CODEX_APP_SERVER_WRITE_ALLOWED_PROJECT_ROOTS": "Sidecar 独立核验的 write 仓库根白名单；启用 write 时必须是已存在的绝对目录列表。",
-    "CODEX_APP_SERVER_WRITE_WORKSPACE_ROOT": "Sidecar 创建受控 Git Worktree 的已存在绝对父目录；调用方不能覆盖。",
-    "CODEX_BIN": "Codex 可执行文件路径；Windows/PM2 环境建议使用绝对路径。",
-    "CODEX_MODEL": "Codex 默认模型；留空使用 Codex 用户配置。",
-    "CODEX_PROFILE": "可选的 Codex Profile 名称。",
-    "DEFAULT_TRACE_MODE": "默认轨迹模式：summary、events 或 raw。",
-    "TRACE_MAX_EVENTS": "events 模式最多返回的结构化事件数。",
-    "TRACE_EVENT_TEXT_CHARS": "单个命令、输出或阶段说明的最大字符数。",
-    "TRACE_RAW_MAX_CHARS": "raw 模式最大返回字符数。",
-    "CODEX_HOME": "Codex 配置目录；留空使用环境变量或当前用户配置。",
-    "CODEX_MODELS_CACHE": "可选 models_cache.json 路径；留空使用 Codex 配置目录中的缓存。",
-    "CODEX_APP_SERVER_MAX_FRAME_BYTES": "Codex JSONL 单帧 UTF-8 字节上限，不含 LF/CRLF；默认16MiB，范围1024..67108864，非法值拒绝。变更后须受控重启Sidecar。",
-    "CODEX_APP_SERVER_IPC_MAX_FRAME_BYTES": "Sidecar IPC 单帧 UTF-8 字节上限，不含 LF/CRLF；默认16MiB，范围1024..67108864，非法值拒绝。变更后须受控重启Sidecar，patch制品上限不变。"
-  },
-  "defaults": {
-    "ENABLE_OPENCODE": true,
-    "ENABLE_MIMOCODE": false,
-    "OPENCODE_BIN": "opencode",
-    "OPENCODE_BASE_URL": "",
-    "OPENCODE_API_KEY": "",
-    "OPENCODE_MODEL": "",
-    "ALLOWED_PROJECT_ROOTS": "/app/VCPToolBox_new",
-    "JOB_ROOT": "/app/VCPToolBox_new/Plugin/AICodeWorker/jobs",
-    "DEFAULT_TIMEOUT_SEC": 600,
-    "MAX_TASK_CHARS": 20000,
-    "ALLOW_DANGEROUS_SKIP_PERMISSIONS": false,
-    "REDACT_SECRETS": true,
-    "PROJECT_CONTEXT": "",
-    "FILE_SIZE_WARN_KB": 200,
-    "MAX_CONCURRENT_JOBS": 1,
-    "ENABLE_ANTIGRAVITY": false,
-    "AGY_BIN": "",
-    "AGY_MODEL": "",
-    "AGY_PROXY": "",
-    "ENABLE_CODEX": false,
-    "ENABLE_CODEX_APP_SERVER_ANALYZE": false,
-    "ENABLE_CODEX_APP_SERVER_PATCH": false,
-    "ENABLE_CODEX_APP_SERVER_WRITE": false,
-    "CODEX_APP_SERVER_WRITE_ALLOWED_PROJECT_ROOTS": "",
-    "CODEX_APP_SERVER_WRITE_WORKSPACE_ROOT": "",
-    "CODEX_BIN": "codex",
-    "CODEX_MODEL": "",
-    "CODEX_PROFILE": "",
-    "DEFAULT_TRACE_MODE": "summary",
-    "TRACE_MAX_EVENTS": 60,
-    "TRACE_EVENT_TEXT_CHARS": 800,
-    "TRACE_RAW_MAX_CHARS": 16000,
-    "CODEX_HOME": "",
-    "CODEX_MODELS_CACHE": "",
-    "CODEX_APP_SERVER_MAX_FRAME_BYTES": 16777216,
-    "CODEX_APP_SERVER_IPC_MAX_FRAME_BYTES": 16777216
+    "ENABLE_OPENCODE": {
+      "type": "boolean",
+      "default": true
+    },
+    "ENABLE_MIMOCODE": {
+      "type": "boolean",
+      "default": false,
+      "description": "预留开关：mimocode worker（暂未启用，保持 false）"
+    },
+    "OPENCODE_BIN": {
+      "type": "string",
+      "default": "opencode"
+    },
+    "OPENCODE_BASE_URL": {
+      "type": "string",
+      "default": ""
+    },
+    "OPENCODE_API_KEY": {
+      "type": "string",
+      "default": ""
+    },
+    "OPENCODE_MODEL": {
+      "type": "string",
+      "default": ""
+    },
+    "ALLOWED_PROJECT_ROOTS": {
+      "type": "string",
+      "default": "/app/VCPToolBox_new"
+    },
+    "JOB_ROOT": {
+      "type": "string",
+      "default": "/app/VCPToolBox_new/Plugin/AICodeWorker/jobs",
+      "description": "任务输出目录（output/logs/patches/meta 均存于此）"
+    },
+    "DEFAULT_TIMEOUT_SEC": {
+      "type": "integer",
+      "default": 600
+    },
+    "MAX_TASK_CHARS": {
+      "type": "integer",
+      "default": 20000
+    },
+    "ALLOW_DANGEROUS_SKIP_PERMISSIONS": {
+      "type": "boolean",
+      "default": false,
+      "description": "已失效(保留仅兼容旧配置)。曾控制analyze/patch是否跳过opencode权限确认，现已改为三种模式恒自动批准(无人值守进程不加此参数会卡死到超时，是修复死锁不是放宽安全)。填什么都不影响实际行为。"
+    },
+    "REDACT_SECRETS": {
+      "type": "boolean",
+      "default": true
+    },
+    "PROJECT_CONTEXT": {
+      "type": "string",
+      "default": "",
+      "description": "项目上下文，自动注入每条任务书，省去 VCP AI 重复描述项目背景"
+    },
+    "FILE_SIZE_WARN_KB": {
+      "type": "number",
+      "default": 200,
+      "description": "大文件预检阈值（KB），超过时 warnings 提醒缩小范围"
+    },
+    "MAX_CONCURRENT_JOBS": {
+      "type": "integer",
+      "default": 1,
+      "description": "全局并发上限(opencode和antigravity共用同一计数，不是各自1个)。超限的run/run_and_wait会被直接拒绝(零资源开销)。2026-06-27崩服务器事故后加的硬保险，不建议调大。"
+    },
+    "ENABLE_ANTIGRAVITY": {
+      "type": "boolean",
+      "default": false,
+      "description": "是否启用 antigravity(agy) worker。复杂/严谨任务可派给它(消耗Gemini Pro配额)，常规活仍默认用opencode。关闭则行为与无此功能时完全一致。"
+    },
+    "AGY_BIN": {
+      "type": "string",
+      "default": "",
+      "description": "agy 可执行文件绝对路径(建议绝对路径，VCP进程PATH通常不含~/.local/bin)。用 `which agy` 查实际路径。"
+    },
+    "AGY_MODEL": {
+      "type": "string",
+      "default": "",
+      "description": "agy 默认模型，留空=用agy登录时的默认模型。调用时可传model参数临时覆盖。"
+    },
+    "AGY_PROXY": {
+      "type": "string",
+      "default": "",
+      "description": "agy连Google/Gemini API必需的代理(墙内必填，如 http://127.0.0.1:7890)。配错=agy连不上。"
+    }
   },
   "capabilities": {
-    "responseModes": {
-      "values": [
-        "compact",
-        "full"
-      ],
-      "description": "query 未显式指定时，wait=false 默认 compact、wait=true 默认 full；responseMode=full 获取完整结果。capabilities 未指定时保持 full。"
-    },
     "invocationCommands": [
       {
         "commandIdentifier": "AICodeWorker",
-        "description": "## 一、核心定位与执行底座\n- 本环境 AICodeWorker 是基于 OpenAI Codex CLI 的专用代码工程调度中心；已全面关闭 OpenCode、Antigravity 等 legacy worker。\n- 每次派发任务必须显式指定 worker=codex。\n\n## 二、模式选型铁律（一票否决制）\n严禁机械串行（analyze -> patch -> write），须根据任务性质一步到位选定模式：\n1. **analyze（只读分析）**：架构测绘、调用链排查、影响面评估。沙箱为 read-only，绝不改动任何文件。\n2. **app-server patch（单/少文件微调）**：仅适用于已有 tracked 普通文件的极小改动。\n   - 【硬门禁】：严禁用于新增文件、删除文件、重命名、权限变更或二进制文件；diff 上限 512 KiB。\n3. **app-server write（新建/重构/实现主力通道）**：\n   - 【适用场景】：凡涉及新建文件（如补写测试、新建模块）、删除、重构、多文件联动修改，必须直接走 write。\n   - 【执行机制】：自动基于干净 Git 根创建独立受控 Git Worktree（workspace-write 沙箱），生成 Candidate Commit。\n   - 【边界感知】：candidateAvailable、resultCommit 为候选交付，不等于主仓库已修改；原仓库有未提交脏文件时自动拒绝。\n\n## 三、模型选型与调度纪律\n1. **默认模型与主力选型（Profile 完全内部化，外层只传模型别名）**：\n   - **【系统默认主力】CommandCode DeepSeek V4.1 Flash Fast（调用别名 deepseek-4.1-flash-commandcode，reasoningEffort=high）**：日常工程开发、批量搬砖、测试编写的首选。上游精确模型为 deepseek/deepseek-v4.1-flash-fast，经由本地 relay 转译。本部署 CODEX_MODEL 已设为该别名；显式 worker=codex、走已启用的 app-server 路由时，省略 model 默认选择此通道，省略 reasoningEffort 默认 high。CommandCode Fast 由上游模型名启用，不等于 Codex service tier；调用仍显式 fastMode=false。\n   - **deepseek-4.1-flash（官方直连通道）**：原生 Responses API 协议直连（1M 上下文，支持 low/high/max 档位）。底层自动绑定物理隔离沙箱，**官方 ChatGPT 订阅零污染、零冲突**。\n   - **gpt-6-luna（reasoningEffort=max）**：官方 ChatGPT 订阅原生通道，仅在复杂架构与特殊需求时显式选型。架构决策与深潜审查选 gpt-6-sol。\n2. **调用体验与隔离铁律**：\n   - 外层与 Agent 调用时**严禁且无需指定 Profile 文件**，直接传入上述模型别名，Sidecar 内部自动完成上游映射、独占 Execution 派发与沙箱绑定。\n   - 所有的 Worktree 事务、文件锁与并发配额依然由中央 Sidecar 全局统管，彻底杜绝 Git 冲突与状态撕裂。\n3. **Fast 模式门禁**：所有 run/run_and_wait 必须显式传 fastMode=false（请求 Standard 档）。仅当用户在本任务明确授权 Fast 时才可传 true；“尽快/继续”不构成授权。\n4. **并发配额**：app-server analyze/patch/write 共享总额度 3（Write 最多 2）。任务终态未释放时持续占槽，超额直接拒绝，不排队。\n5. **异步推进纪律**：默认 command=run。成功取得 jobId 后必须立即结束当轮会话，严禁用心流心跳（Flowlock）轮询后台任务；用户询问或要求继续时，单次执行 command=query, wait=false, responseMode=compact。只有用户明确要求同步等待时才使用 run_and_wait。\n\n## 四、前端双模态协同与交付规范\n1. **UI 协同契约**：VCPChat 已上线伴随检查器抽屉（右上角）与独立全屏工作台（TabBar）。任务提交后用户可在前端直接观测 Trace 与实时状态。\n2. **会话交付纪律**：任务验收通过后，严禁在聊天窗口全量倾倒原始 Diff 或完整终端日志。\n3. **标准交割格式**：\n   - 核心改动摘要（涉及文件、关键逻辑）；\n   - 验收证据（执行的测试命令、真实退出码、测试结果）；\n   - 候选交付标识（Candidate Commit SHA 或 Patch 路径）；\n   - 引导用户可在侧栏抽屉或全屏工作台中一键审查与合并。"
+        "description": "## AICodeWorker — 让免费 AI 干活，让付费模型做决策\n\n**核心用途**：把耗 Token 的代码读写任务交给本地免费的 opencode 执行，VCP 模型只需下命令和看结果。\n\n---\n\n## 🚀 最快上手：用 preset 参数（低算力模型推荐）\n\n只需填两行，插件自动生成任务书：\n\n```\ncommand: run_and_wait\npreset: [预设名]\ntargetPath: [文件或目录的绝对路径]\nprojectPath: [可选，不填时从 targetPath 自动推导]\n```\n\n### 7 个内置预设速查表\n\n| preset | 说明 | 必填参数 | 可选参数 |\n|--------|------|---------|---------|\n| index | 列出文件所有函数索引（行号·名称·功能） | targetPath | — |\n| read | 读取文件完整内容并原文输出 | targetPath | — |\n| scan | 扫描目录树 + 每个文件用途说明 | targetPath | depth（层数） |\n| bug | 分析某个错误的根本原因 | targetPath, error | detail（补充上下文） |\n| set | 修改文件中某个配置项/变量的值 | targetPath, key, value | — |\n| append | 在文件末尾追加内容 | targetPath, content | position（位置描述） |\n| create | 创建或覆写一个文件 | targetPath, what | — |\n\n### preset 调用示例\n\n**看文件函数索引（index）**：\n```\ncommand:「始」run_and_wait「末」,\npreset:「始」index「末」,\ntargetPath:「始」/app/VCPToolBox_new/Plugin/AICodeWorker/AICodeWorker.js「末」\n```\n\n**读取配置文件（read）**：\n```\ncommand:「始」run_and_wait「末」,\npreset:「始」read「末」,\ntargetPath:「始」/app/VCPToolBox_new/config.env「末」\n```\n\n**扫描目录（scan）**：\n```\ncommand:「始」run_and_wait「末」,\npreset:「始」scan「末」,\ntargetPath:「始」/app/VCPToolBox_new/Plugin「末」,\ndepth:「始」2「末」\n```\n\n**分析错误（bug）**：\n```\ncommand:「始」run_and_wait「末」,\npreset:「始」bug「末」,\ntargetPath:「始」/app/VCPToolBox_new/Plugin/AICodeWorker/AICodeWorker.js「末」,\nerror:「始」TypeError: Cannot read property 'trim' of undefined at line 402「末」\n```\n\n**改配置值（set）**：\n```\ncommand:「始」run_and_wait「末」,\npreset:「始」set「末」,\ntargetPath:「始」/app/VCPToolBox_new/Plugin/AICodeWorker/config.env「末」,\nkey:「始」DEFAULT_TIMEOUT_SEC「末」,\nvalue:「始」900「末」\n```\n\n**追加一行内容（append）**：\n```\ncommand:「始」run_and_wait「末」,\npreset:「始」append「末」,\ntargetPath:「始」/app/VCPToolBox_new/Plugin/AICodeWorker/config.env「末」,\ncontent:「始」NEW_PARAM=hello「末」\n```\n\n**创建新文件（create）**：\n```\ncommand:「始」run_and_wait「末」,\npreset:「始」create「末」,\ntargetPath:「始」/app/VCPToolBox_new/Plugin/AICodeWorker/notes.md「末」,\nwhat:「始」记录 AICodeWorker 版本历史，格式：## vX.Y.Z 换行 - 变更说明「末」\n```\n\n---\n\n## ⚡ 白话触发词对照表\n\n当用户用自然语言说以下话时，选对应 preset：\n\n| 用户说的话 | 选这个 preset | 还需要的参数 |\n|-----------|-------------|------------|\n| \"看看这个文件/函数/代码\" | index | targetPath |\n| \"读一下/把内容给我看\" | read | targetPath |\n| \"扫一下目录/看看有哪些文件\" | scan | targetPath |\n| \"帮我查一下这个报错/错误原因\" | bug | targetPath + error |\n| \"把XXX改成YYY/修改配置\" | set | targetPath + key + value |\n| \"在文件末尾加一行/追加\" | append | targetPath + content |\n| \"帮我创建一个文件/新建\" | create | targetPath + what |\n| \"三方工具/牛马/opencode 去分析\" | 自写 task，mode=analyze | projectPath + task |\n| \"三方工具去改/修复\" | 自写 task，mode=write | projectPath + task |\n\n---\n\n## 📝 进阶：自己写任务书（复杂任务）\n\n当预设满足不了需求时，手写 task 参数。\n\n### 三种模式\n\n| mode | 行为 | 适用场景 |\n|------|------|---------|\n| analyze（默认）| 只读，禁止修改文件 | 理解代码、排查 bug、读取内容 |\n| patch | 输出 diff，不直接落盘 | 需人工审查再决定是否改 |\n| write | 直接修改/新增文件 | 需求明确、已确认要改 |\n\n### 填空模板（复制后替换 [] 内容）\n\n**分析/读取类**：\n```\ncommand:「始」run_and_wait「末」,\nprojectPath:「始」[项目目录绝对路径]「末」,\ntask:「始」请分析 [文件绝对路径] 的 [具体内容]，[输出要求]，不修改任何文件。「末」,\nmode:「始」analyze「末」\n```\n\n**修改单个值**：\n```\ncommand:「始」run_and_wait「末」,\nprojectPath:「始」[项目目录绝对路径]「末」,\ntask:「始」请修改 [文件绝对路径]，将 [目标内容] 从 [旧值] 改为 [新值]。约束：只改这一处，禁止修改其他文件。验证：修改后 grep [关键词] 并在报告中附输出。「末」,\nmode:「始」write「末」\n```\n\n**创建/写入文件**：\n```\ncommand:「始」run_and_wait「末」,\nprojectPath:「始」[项目目录绝对路径]「末」,\ntask:「始」请在 [文件绝对路径] 创建文件，内容要求：[详细描述内容和格式]。约束：只操作这一个文件。验证：写入后读取前30行并在报告中附输出。「末」,\nmode:「始」write「末」\n```\n\n### 任务书六要素\n\n```\nWhat    做什么？动词明确（分析/修改/新增/删除）\nWhere   操作哪个绝对路径？\nDon't   禁止动什么？（禁改其他文件/禁装依赖）\nProve   怎么验证？（ls / cat / grep 看输出）\nReport  报告格式？（附命令输出/输出摘要）\nIf Fail 失败怎么办？（回滚/保留原文件）\n```\n\n---\n\n## 📋 完整参数参考\n\n### run / run_and_wait 参数\n\n| 参数 | 必填 | 说明 |\n|------|------|------|\n| preset | 否 | 预设名，填了可省略 task/projectPath |\n| targetPath | preset时必填 | 目标文件/目录路径 |\n| projectPath | 否* | opencode 工作目录；preset 时可省略 |\n| task | 否* | 任务描述；填了 preset 可省略 |\n| mode | 否 | analyze（默认）/ patch / write |\n| timeoutSec | 否 | 超时秒数，默认 600 |\n| summaryHint | 否 | 指定从哪个关键词后提取摘要 |\n| worker | 否 | 默认 opencode |\n\n### 返回字段\n\n| 字段 | 说明 |\n|------|------|\n| warnings | 任务书预检告警，含 level: error/warn |\n| fileReadList | opencode 实际读取的文件清单 |\n| summary | 从【执行结果摘要】锚点提取的结论（≤60字） |\n| output | opencode 完整输出（超 50KB 自动截断） |\n| outputFile | 完整输出文件路径（截断时用 ServerFileOperator 读） |\n| state | completed / failed / running / timeout / cancelled |\n\n### 其他命令\n\n- query：查询任务进度（参数：jobId）\n- listJobs：列出历史任务（参数：limit，默认10）\n- cancel：取消任务（参数：jobId）\n- capabilities：查看插件能力和 opencode 版本\n\n## 多 Worker 协作（worker 参数；antigravity 需 ENABLE_ANTIGRAVITY=true）\n- worker:opencode（默认）= 本地免费模型，常规/批量活，不耗配额。\n- worker:antigravity = Gemini 3 强模型，**复杂/需严谨代码设计的任务、或用户点名用 agy 时**才用；消耗 Gemini Pro 配额(约1500/天)；可加 model 参数指定 agy 模型(最难的活用更强模型)。\n- **多协作工作流**：① 把用户问题拆成多份任务书 ② 简单的 run(worker=opencode)、复杂的 run(worker=antigravity) ③ 各自拿到 jobId ④ query 逐个收集结果 ⑤ 综合两边结果回复用户。\n- ⚠️ **内存警告**：每个 opencode 实例启动后占用约 1.5~2G 内存，服务器总内存上限 6G。**严禁同时并发派出多个 AICodeWorker**，否则会撑爆内存导致服务器卡死。正确做法：**串行调用**——等上一个 run_and_wait 返回结果后，再发下一个。 ⚠️ 2026-06-27此规则已升级为代码强制：超过 MAX_CONCURRENT_JOBS(默认1) 时提交的 run/run_and_wait 会被直接拒绝(报错而非排队/卡死)，opencode和antigravity共用同一计数。被拒绝时不用慌，等当前任务跑完(listJobs查看)再提交即可。\n- 注意：并行派活时不同 worker 的任务书要操作**不相交的文件**，避免写冲突；有依赖关系的任务串行做。\n- 可用性先用 capabilities 查；ENABLE_ANTIGRAVITY=false 时只有 opencode。\n\n### worker:antigravity 抄作业（复杂任务点名 agy；低算力模型照填）\n\n（要更强模型再加一行 model:「始」Gemini 3.1 Pro (High)「末」）",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」AICodeWorker「末」,\ncommand:「始」run_and_wait「末」,\nworker:「始」antigravity「末」,\nprojectPath:「始」/app/VCPToolBox_new「末」,\ntask:「始」分析 xxx.js 的逻辑并指出潜在 bug，不修改文件。「末」,\nmode:「始」analyze「末」\n<<<[END_TOOL_REQUEST]>>>"
       }
     ]
   }
