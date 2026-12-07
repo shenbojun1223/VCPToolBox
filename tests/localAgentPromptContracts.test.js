@@ -164,7 +164,7 @@ test('Forge prompt references stay aligned with latest ProjectForge/ServerProjec
         assert.ok(zanni.includes(token), `Zanni.txt subagent: ${token}`);
     }
     assert.ok(!zanni.includes('DeepMemo'), 'Zanni.txt omits DeepMemo');
-    assert.ok(!zanni.includes('TopicMemo'), 'Zanni.txt omits TopicMemo');
+    assert.ok(zanni.includes('TopicSponsor') && zanni.includes('TopicMemo'), 'Zanni.txt documents V-Comm TopicSponsor and TopicMemo');
 
     const lucy = read('Lucy.txt');
     for (const token of [

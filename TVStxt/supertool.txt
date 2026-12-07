@@ -26,7 +26,11 @@ content:「始ESCAPE」这是一个优先正则保护字段，内部可以输入
 
 —— 系统元查询工具 ——
 - 定时任务查询：`TimedTaskQuery` — `task_id, action?:'cancel'` (查进度或取消任务)
-- 工具调用审计：`ToolCallRecordQuery` — `id?, maid?, targetTool?, from?:ISO8601, to?:ISO8601, search?`
+- 工具调用黑匣子：`ToolCallRecordQuery` — `id?, detail?:true, caller?, targetTool?, status?:running|success|failure, from?:ISO8601, to?:ISO8601, search?, limit?`
+  - 每轮摘要附带的 `tcr-...` 即黑匣子记录 ID，可用于回捞未加 `ink` 丢失的历史回执、耗时结果或多模态图片资产（传 `id` + `detail:true` 取完整详情与图片 URL，否则默认截断摘要）。
+  - 署名过滤默认沿用外层 `maid`（仅查自己）；跨 Agent 排障或查无署名系统调用传 `caller:'目标名'` 或 `caller:'all'` / `'*'`（按精确 `id` 查询时自动不限署名）。
+- V能力按需手册：`VAbility`（客户端插件，纯只读）— `command:'list'` 列出高级回复能力库全部 `name`/`id`（含未启用项）；`get:'精确名称或ID'`（可省 `command`，不可与 `name`/`id` 混填；重名改传 `id`）读取完整正文。
+  - 用于按需查阅未常驻开启的功能手册（如文坊、V图表、Loom、HTML多媒体、占卜掷骰及用户自定义能力）；不修改启用开关，不解析 `{{...}}` 动态占位符。
 
 —— 用户联络工具 ——
 - 邮件：`VCPClawMail` — `command:'send_mail', to?, subject, body`；发送前确认当前用户授权的收件人、用途与内容，不沿用其他部署的私人邮箱。
