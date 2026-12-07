@@ -54,7 +54,7 @@ test('audit real Rust store through KBM and RAG message injection', async () => 
             }))
         }, new Float32Array([1,0,0,0, 0.8,0.6,0,0, 0.6,0.5,0.5,0]),
         new Float32Array([1,0,0,0, 0.8,0.6,0,0, 0.8,0.6,0,0, 0,1,0,0, 0,1,0,0]));
-        assert.equal(await kb.tagMemoEngine.doMatrixRebuild({ reason: 'audit' }), true);
+        assert.equal(await kb.tagMemoEngine.doMatrixRebuild({ reason: 'audit', geometryOptions: { local: { minNeighbors: 1 } } }), true);
         const native = await kb.executeNativeRiverQuery(
             { text: 'alpha migration', vector: query },
             { diaryNames: ['A', 'B'], topK: 2, fallbackToLegacy: false }
@@ -192,7 +192,8 @@ test('audit real Rust store through KBM and RAG message injection', async () => 
         const degraded = await kb.executeNativeRiverQuery(
             { text: 'degraded', vector: query }, { diaryNames: ['A'], topK: 1 }
         );
-        assert.equal(degraded.diagnostics.retrievalEngine, 'knn');
+        assert.equal(degraded.diagnostics.retrievalEngine, 'warped_ann');
+        assert.equal(degraded.diagnostics.degraded, true);
         await assert.rejects(
             rag.getContextBridge().retrieveDiary({
                 diaryNames: ['A'], queryVector: query, fallback: 'none'
@@ -202,11 +203,11 @@ test('audit real Rust store through KBM and RAG message injection', async () => 
         const bridge = await rag.getContextBridge().retrieveDiary({
             diaryNames: ['A'], queryVector: query, fallback: 'knn'
         });
-        assert.equal(bridge.results[0].retrievalEngine, 'knn');
+        assert.equal(bridge.results[0].retrievalEngine, 'warped_ann');
         assert.equal(bridge.meta.engine, 'knn');
         assert.equal(bridge.meta.riverMemoUsed, false);
         assert.equal(bridge.meta.nativeJointQueryUsed, false);
-        assert.equal(bridge.meta.fallbackReason, 'memo-artifact-unavailable');
+        assert.equal(bridge.meta.fallbackReason, 'memo-unavailable');
         console.log('[CHAIN AUDIT] bridge rejects forbidden fallback and labels allowed KNN');
     } finally {
         rag.shutdown();

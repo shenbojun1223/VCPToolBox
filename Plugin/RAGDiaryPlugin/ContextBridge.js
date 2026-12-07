@@ -189,8 +189,10 @@ function createContextBridge(self) {
                         { diaryNames: names, topK: safeK, candidateK, coreTags, enabled: true, fallbackToLegacy: true }
                     );
                     if (!Array.isArray(result?.results)) throw new Error('Invalid RiverMemo result');
-                    const degradedToKnn = result.diagnostics?.retrievalEngine === 'knn'
-                        || result.results.some(item => item?.retrievalEngine === 'knn');
+                    const isDegradedEngine = value => value === 'knn' || value === 'warped_ann';
+                    const degradedToKnn = result.diagnostics?.degraded === true
+                        || isDegradedEngine(result.diagnostics?.retrievalEngine)
+                        || result.results.some(item => isDegradedEngine(item?.retrievalEngine));
                     if (degradedToKnn) {
                         if (fallback !== 'knn') {
                             throw Object.assign(new Error('RiverMemo degraded to KNN but fallback is disabled'), {
