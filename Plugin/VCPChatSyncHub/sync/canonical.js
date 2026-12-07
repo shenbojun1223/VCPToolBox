@@ -195,6 +195,153 @@ function flattenMessageContent(value) {
   return null;
 }
 
+const MAX_ASSISTANT_SEGMENTS = 2048;
+const MAX_SEGMENT_TOOL_CALLS = 256;
+const MAX_NATIVE_TOOL_EVENTS = 128;
+const NATIVE_TOOL_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+const NATIVE_TOOL_NAME_PATTERN = /^[A-Za-z0-9_.:/-]{1,128}$/;
+const NATIVE_TOOL_STATUSES = new Set([
+  "pending",
+  "running",
+  "succeeded",
+  "failed",
+  "denied",
+  "cancelled",
+  "unknown",
+]);
+const NATIVE_TOOL_EVIDENCE = new Set([
+  "transport_reported",
+  "missing_terminal",
+]);
+
+function canonicalizeAssistantSegments(value, role, content) {
+  if (
+    role !== "assistant" ||
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_ASSISTANT_SEGMENTS
+  ) {
+    return null;
+  }
+  const normalized = [];
+  const flatParts = [];
+  for (const segment of value) {
+    if (!isPlainObject(segment)) return null;
+    const hasToolCalls = Object.prototype.hasOwnProperty.call(segment, "tool_calls");
+    const hasContent = Object.prototype.hasOwnProperty.call(segment, "content");
+    const hasReceipt = Object.prototype.hasOwnProperty.call(segment, "receipt");
+    if (hasToolCalls) {
+      if (
+        hasContent ||
+        hasReceipt ||
+        !Array.isArray(segment.tool_calls) ||
+        segment.tool_calls.length === 0 ||
+        segment.tool_calls.length > MAX_SEGMENT_TOOL_CALLS
+      ) {
+        return null;
+      }
+      const seenCallIds = new Set();
+      const toolCalls = [];
+      for (const call of segment.tool_calls) {
+        if (
+          !isPlainObject(call) ||
+          typeof call.id !== "string" ||
+          call.id.length === 0 ||
+          seenCallIds.has(call.id) ||
+          call.type !== "function" ||
+          !isPlainObject(call.function) ||
+          typeof call.function.name !== "string" ||
+          call.function.name.length === 0 ||
+          typeof call.function.arguments !== "string"
+        ) {
+          return null;
+        }
+        seenCallIds.add(call.id);
+        toolCalls.push({
+          id: call.id,
+          type: "function",
+          function: {
+            name: call.function.name,
+            arguments: call.function.arguments,
+          },
+        });
+      }
+      normalized.push({ tool_calls: toolCalls });
+      continue;
+    }
+    if (typeof segment.content !== "string") return null;
+    if (hasReceipt && segment.receipt !== undefined && typeof segment.receipt !== "boolean") {
+      return null;
+    }
+    flatParts.push(segment.content);
+    normalized.push(
+      segment.receipt === true
+        ? { content: segment.content, receipt: true }
+        : { content: segment.content },
+    );
+  }
+  if (flatParts.join("") !== content) return null;
+  return normalized;
+}
+
+function canonicalizeNativeToolEvents(value, role) {
+  if (
+    role !== "assistant" ||
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_NATIVE_TOOL_EVENTS
+  ) {
+    return null;
+  }
+  const seen = new Set();
+  const normalized = [];
+  for (const item of value) {
+    if (
+      !isPlainObject(item) ||
+      item.schema !== 1 ||
+      item.source !== "agy-native" ||
+      typeof item.requestId !== "string" ||
+      !NATIVE_TOOL_ID_PATTERN.test(item.requestId) ||
+      typeof item.callId !== "string" ||
+      !NATIVE_TOOL_ID_PATTERN.test(item.callId) ||
+      !Number.isSafeInteger(item.revision) ||
+      item.revision < 0 ||
+      !Number.isSafeInteger(item.sequence) ||
+      item.sequence < 1 ||
+      !NATIVE_TOOL_STATUSES.has(item.status) ||
+      item.detailsPolicy !== "withheld" ||
+      !NATIVE_TOOL_EVIDENCE.has(item.evidence)
+    ) {
+      return null;
+    }
+    if (
+      item.name !== null &&
+      (typeof item.name !== "string" || !NATIVE_TOOL_NAME_PATTERN.test(item.name))
+    ) {
+      return null;
+    }
+    if (item.evidence === "missing_terminal" && item.status !== "unknown") {
+      return null;
+    }
+    const key = `${item.requestId}\0${item.callId}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    normalized.push({
+      schema: 1,
+      source: "agy-native",
+      requestId: item.requestId,
+      callId: item.callId,
+      revision: item.revision,
+      sequence: item.sequence,
+      name: item.name,
+      status: item.status,
+      evidence: item.evidence,
+      detailsPolicy: "withheld",
+    });
+  }
+  return normalized;
+}
+
 function canonicalizeMessage(
   value,
   topicId,
@@ -302,6 +449,23 @@ function canonicalizeMessage(
 
   if (isPlainObject(value.contextCompaction)) {
     message.contextCompaction = value.contextCompaction;
+  }
+
+  const assistantSegments = canonicalizeAssistantSegments(
+    value.assistantSegments,
+    role,
+    message.content,
+  );
+  if (assistantSegments) {
+    message.assistantSegments = assistantSegments;
+  }
+
+  const nativeToolEvents = canonicalizeNativeToolEvents(
+    value.nativeToolEvents,
+    role,
+  );
+  if (nativeToolEvents) {
+    message.nativeToolEvents = nativeToolEvents;
   }
 
   return message;
@@ -432,9 +596,11 @@ module.exports = {
   SyncProtocolError,
   WIRE_PROTOCOL_VERSION,
   canonicalSha256,
+  canonicalizeAssistantSegments,
   canonicalizeAttachment,
   canonicalizeHistory,
   canonicalizeMessage,
+  canonicalizeNativeToolEvents,
   canonicalizeTopicFrame,
   flattenMessageContent,
   messageContentHash,

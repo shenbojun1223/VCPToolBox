@@ -27,7 +27,10 @@ const {
   writeHistoryAtomic,
 } = require("./sync/message");
 const { canonicalizeHistory } = require("./sync/canonical");
-const { projectMobileTopic } = require("./sync/projection");
+const {
+  preserveDesktopExtensionsOnMobilePush,
+  projectMobileTopic,
+} = require("./sync/projection");
 const { acquireLock } = require("./utils/lock");
 const {
   AGENT_TOPIC_SYNC_FIELDS,
@@ -1117,7 +1120,12 @@ async function pullMessages14(topic, appDataPath, { ownerDto = false } = {}) {
   }
   const messages = selected.map((message) => {
     const { contentHash, ...value } = message;
-    if (ownerDto) value.contentHash = messageHash14(message);
+    if (ownerDto) {
+      // VCPMobile MessageSyncDTO does not store or render desktop-only tool cards.
+      delete value.assistantSegments;
+      delete value.nativeToolEvents;
+      value.contentHash = messageHash14(message);
+    }
     value.updatedAt = Number.isSafeInteger(value.updatedAt)
       ? value.updatedAt
       : Number.isSafeInteger(value.timestamp)
@@ -1202,7 +1210,15 @@ async function pushMessages14(frame, appDataPath, { ownerDto = true } = {}) {
         .filter((message) => !persistedTombstones.has(message?.id))
         .map((message) => [message.id, message]),
     );
-    for (const message of projected.messages) messageMap.set(message.id, message);
+    for (const message of projected.messages) {
+      const existing = messageMap.get(message.id);
+      messageMap.set(
+        message.id,
+        ownerDto
+          ? preserveDesktopExtensionsOnMobilePush(existing, message)
+          : message,
+      );
+    }
     for (const tombstone of frame.deletedMessages) {
       messageMap.delete(tombstone.msgId);
       recordWire14Tombstone({

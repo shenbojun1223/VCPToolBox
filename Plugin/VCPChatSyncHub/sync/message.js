@@ -20,7 +20,10 @@ const { getLogger } = require("../core/logger");
 const { acquireLock } = require("../utils/lock");
 const { parseJsonWithoutDuplicateKeys } = require("../protocol");
 const { canonicalizeHistory } = require("./canonical");
-const { projectMobileTopic } = require("./projection");
+const {
+  preserveDesktopExtensionsOnMobilePush,
+  projectMobileTopic,
+} = require("./projection");
 const {
   createHttpErrorBody,
   createStreamErrorFrame,
@@ -312,9 +315,15 @@ async function downloadMessagesStreamRaw(requests, appDataPath, res) {
       const { history } = await readHistoryStrict(historyPath);
       const canonical = canonicalizeHistory(history, safeTopicId);
       const wanted = new Set(msgIds);
-      const messages = wanted.size === 0
+      const selected = wanted.size === 0
         ? canonical.frame.messages
         : canonical.frame.messages.filter((message) => wanted.has(message.id));
+      const messages = selected.map((message) => {
+        const mobileMessage = { ...message };
+        delete mobileMessage.assistantSegments;
+        delete mobileMessage.nativeToolEvents;
+        return mobileMessage;
+      });
       if (wanted.size > 0) {
         const actual = new Set(messages.map((message) => message.id));
         if (actual.size !== wanted.size || [...wanted].some((id) => !actual.has(id))) {
@@ -423,7 +432,13 @@ async function doUploadSingleTopic(safeTopicId, messages, appDataPath, row) {
     }
 
     for (const desktopMessage of projected.messages) {
-      msgMap.set(desktopMessage.id, desktopMessage);
+      msgMap.set(
+        desktopMessage.id,
+        preserveDesktopExtensionsOnMobilePush(
+          msgMap.get(desktopMessage.id),
+          desktopMessage,
+        ),
+      );
     }
 
     const finalHistory = Array.from(msgMap.values()).sort(

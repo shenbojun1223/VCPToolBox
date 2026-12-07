@@ -8,7 +8,9 @@ const { getExtensionFromType } = require("../utils/mime");
 const {
   BoundedWarnings,
   SyncProtocolError,
+  canonicalizeAssistantSegments,
   canonicalizeMessage,
+  canonicalizeNativeToolEvents,
 } = require("./canonical");
 
 async function resolveAttachmentPath(db, hash, allowedRoot = null) {
@@ -71,6 +73,12 @@ async function projectMobileMessage({
     timestamp: canonical.timestamp,
     ...(canonical.contextCompaction && typeof canonical.contextCompaction === "object"
       ? { contextCompaction: canonical.contextCompaction }
+      : {}),
+    ...(Array.isArray(canonical.assistantSegments)
+      ? { assistantSegments: canonical.assistantSegments }
+      : {}),
+    ...(Array.isArray(canonical.nativeToolEvents)
+      ? { nativeToolEvents: canonical.nativeToolEvents }
       : {}),
   };
   const neededAttachmentHashes = new Set();
@@ -187,7 +195,61 @@ async function projectMobileTopic({
   };
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Mobile clients do not persist desktop-only message metadata (assistantSegments,
+ * nativeToolEvents, contextCompaction). Retain validated desktop extensions only
+ * when a mobile push carries identical role and content; drop stale segments if
+ * mobile edited the message text.
+ */
+function preserveDesktopExtensionsOnMobilePush(existing, incoming) {
+  if (!isPlainObject(existing) || !isPlainObject(incoming)) return incoming;
+  if (existing.role !== incoming.role || existing.content !== incoming.content) {
+    return incoming;
+  }
+
+  let merged = null;
+  const ensureMerged = () => {
+    if (!merged) merged = { ...incoming };
+    return merged;
+  };
+
+  if (
+    !Object.prototype.hasOwnProperty.call(incoming, "contextCompaction") &&
+    isPlainObject(existing.contextCompaction)
+  ) {
+    ensureMerged().contextCompaction = existing.contextCompaction;
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(incoming, "assistantSegments")) {
+    const segments = canonicalizeAssistantSegments(
+      existing.assistantSegments,
+      incoming.role,
+      incoming.content,
+    );
+    if (segments) {
+      ensureMerged().assistantSegments = segments;
+    }
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(incoming, "nativeToolEvents")) {
+    const events = canonicalizeNativeToolEvents(
+      existing.nativeToolEvents,
+      incoming.role,
+    );
+    if (events) {
+      ensureMerged().nativeToolEvents = events;
+    }
+  }
+
+  return merged || incoming;
+}
+
 module.exports = {
+  preserveDesktopExtensionsOnMobilePush,
   projectMobileMessage,
   projectMobileTopic,
   resolveAttachmentPath,
