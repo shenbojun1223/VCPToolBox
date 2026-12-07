@@ -12,9 +12,10 @@
     "updateIntervalMinutes": 360,
     "timelineDays": 3,
     "fallbackMessageCount": 30,
-    "model": "gemini-3.8-flash",
-    "maxContextTokens": 100000,
-    "maxOutputTokens": 2000
+    "model": "deepseek-v4.1-flash",
+    "maxContextTokens": 500000,
+    "maxOutputTokens": 4000,
+    "disableThinking": true
   },
   "description": {
     "enabled": "OneRing 热开关。false 时插件直接透传 messages，不再读取 ONERING_ENABLED 环境开关。",

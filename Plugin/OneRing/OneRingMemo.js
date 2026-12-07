@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const db = require('./OneRingDB.js');
 const { getTrayMemo, clearTrayMemo } = require('../../modules/memoryTrayMemoProvenance');
+const { resolveOpenCodeGoSession } = require('../../modules/opencodeGoSession');
 
 const MEMO_TRIGGER_REGEX = /\[\[OneRingMemo::([^:\]\r\n]+?)\]\]/g;
 const DEFAULT_CONFIG = Object.freeze({
@@ -14,7 +15,8 @@ const DEFAULT_CONFIG = Object.freeze({
     fallbackMessageCount: 30,
     model: '',
     maxContextTokens: 32000,
-    maxOutputTokens: 2000
+    maxOutputTokens: 2000,
+    disableThinking: true
 });
 
 let projectBasePath = '';
@@ -82,7 +84,9 @@ function normalizeConfig(raw = {}) {
         fallbackMessageCount: normalizePositiveInteger(raw.fallbackMessageCount, DEFAULT_CONFIG.fallbackMessageCount, 1, 1000),
         model: String(raw.model || '').trim(),
         maxContextTokens: normalizePositiveInteger(raw.maxContextTokens, DEFAULT_CONFIG.maxContextTokens, 1024, 1000000),
-        maxOutputTokens: normalizePositiveInteger(raw.maxOutputTokens, DEFAULT_CONFIG.maxOutputTokens, 128, 100000)
+        maxOutputTokens: normalizePositiveInteger(raw.maxOutputTokens, DEFAULT_CONFIG.maxOutputTokens, 128, 100000),
+        // 显式置为 false 才会放开思维链；缺省与任何非 false 值都视为关闭。
+        disableThinking: raw.disableThinking !== false
     };
 }
 
@@ -471,7 +475,25 @@ function extractSummaryHeadingDates(output) {
     )].sort();
 }
 
-async function callSummaryModel(model, systemPrompt, input, memoConfig) {
+// OneRingMemo 是内部任务，不经过主聊天链路（modules/chatCompletionHandler.js）的
+// x-opencode-session 注入点。opencode 渠道要求每个请求携带可路由的 session id，
+// 缺失会被上游以 400 MissingSessionID 直接拒绝。此处复用主链路同一个派生器，
+// 按 Agent 维度构造稳定 conversationId：同一 Agent 的分段摘要与递归合并共享同一
+// session 以利上游 prefix cache，不同 Agent 互不串用。切勿改用该派生器的 fallback
+// 分支（以首条消息正文为种子）——摘要每次输入都不同，会导致 session id 每次漂移。
+// HMAC 摘要输出 vcp_<32hex>，天然满足 SESSION_ID_PATTERN，不受 Agent 名含中文影响。
+function resolveMemoSessionHeader(agentName) {
+    const gate = runtimeConfig.OpenCodeGoSessionEnabled ?? process.env.OpenCodeGoSessionEnabled;
+    if (String(gate) !== 'true') return {};
+    const scope = String(agentName || '').trim() || 'unscoped';
+    const sessionId = resolveOpenCodeGoSession(
+        { headers: {}, body: { conversationId: `onering-memo-${scope}` } },
+        runtimeConfig.Key || process.env.Key
+    );
+    return sessionId ? { 'x-opencode-session': sessionId } : {};
+}
+
+async function callSummaryModel(model, systemPrompt, input, memoConfig, agentName) {
     // OneRingMemo summarizes archived conversation text. Historical protocol
     // markers must remain inert data, so this internal task bypasses the normal
     // Agent/RAG/OneRing chat preprocessing route.
@@ -484,6 +506,23 @@ async function callSummaryModel(model, systemPrompt, input, memoConfig) {
     const baseMaxTokens = Math.max(128, Number(memoConfig.maxOutputTokens) || 2000);
     const requiredDates = extractAuthoritativeInputDates(input);
     const maxAttempts = 3;
+    const sessionHeader = resolveMemoSessionHeader(agentName);
+    // 推理模型的思维链与正文共享同一 max_tokens 预算。OneRingMemo 的任务（跨十万级
+    // token 输入做事实去重，并满足哨兵与日期段的严格结构契约）会让思维链无法收敛，
+    // 实测 2000/4000/8000 三档全部出现 reasoning_tokens 精确等于 max_tokens、
+    // content 为空、finish_reason=length。抬高预算只是让它想得更久，不是解法。
+    //
+    // 2026-12-01 经 NewAPI → opencode 实盘探测（deepseek-v4.1-flash）：
+    //   thinking:{type:'disabled'}  → reasoning_tokens 28 → 0
+    //   enable_thinking:false       → reasoning_tokens 28 → 0
+    //   reasoning_effort:'minimal'/'low' → 28 → 41/54（是档位而非开关，反而更长）
+    //   thinking budget_tokens:0    → 28 → 10（软约束，未归零）
+    // 故只采用前两个字段，并同时发送以兼容不同上游的命名差异。
+    // 若未来 memo.model 指向的供应商对这两个未知字段回 400，把 OneRingConfig.json 的
+    // memo.disableThinking 设为 false 即可退回原行为，无需改码。
+    const thinkingPayload = memoConfig.disableThinking === false
+        ? {}
+        : { thinking: { type: 'disabled' }, enable_thinking: false };
     let lastError = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -497,12 +536,14 @@ async function callSummaryModel(model, systemPrompt, input, memoConfig) {
                 headers: {
                     'Content-Type': 'application/json',
                     Accept: 'application/json',
-                    Authorization: `Bearer ${apiKey}`
+                    Authorization: `Bearer ${apiKey}`,
+                    ...sessionHeader
                 },
                 body: JSON.stringify({
                     model,
                     stream: false,
                     max_tokens: requestMaxTokens,
+                    ...thinkingPayload,
                     messages: [
                         { role: 'system', content: systemPrompt },
                         { role: 'user', content: input }
@@ -541,15 +582,36 @@ async function callSummaryModel(model, systemPrompt, input, memoConfig) {
         const choice = payload?.choices?.[0];
         const output = choice?.message?.content;
         const finishReason = String(choice?.finish_reason || '').trim();
+        const reasoningTokens = Number(
+            payload?.usage?.completion_tokens_details?.reasoning_tokens
+        );
 
-        if (typeof output !== 'string' || !output.trim()) {
-            lastError = new Error('摘要模型未返回有效文本');
-            if (attempt + 1 < maxAttempts) continue;
-            throw lastError;
-        }
-
+        // 判据顺序是有意为之：content_filter / 截断这两种失败都会让 content 为空，
+        // 若先判空正文就会把全部原因统一误报为「未返回有效文本」，掩盖真实故障。
+        // 安全策略中止不可重试，必须先于空正文分支短路。
         if (/content_filter|safety|blocked/i.test(finishReason)) {
             throw new Error(`摘要模型因安全策略中止输出: ${finishReason}`);
+        }
+
+        if (typeof output !== 'string' || !output.trim()) {
+            // 推理模型的思维链与正文共享同一输出预算，thinking 耗尽 max_tokens 时
+            // content 会为空且 finish_reason=length。这里把判据原样带出，避免被当成
+            // 网络或渠道问题误排查。
+            const emptyDiagnostics = [
+                `max_tokens=${requestMaxTokens}`,
+                `finish_reason=${finishReason || 'unknown'}`
+            ];
+            if (Number.isFinite(reasoningTokens)) {
+                emptyDiagnostics.push(`reasoning_tokens=${reasoningTokens}`);
+            }
+            const truncated = /length|max[_ -]?tokens/i.test(finishReason);
+            lastError = new Error(
+                `摘要模型未返回有效正文${truncated ? '（输出预算耗尽被截断）' : ''}`
+                + `（第 ${attempt + 1}/${maxAttempts} 次，${emptyDiagnostics.join('，')}）`
+            );
+            console.warn(`[OneRingMemo] ${lastError.message}`);
+            if (attempt + 1 < maxAttempts) continue;
+            throw lastError;
         }
 
         const sentinelExpression = /\s*\[\[ONERING_MEMO_COMPLETE\]\]\s*$/;
@@ -636,7 +698,8 @@ async function recursivelySummarize(agentName, timeline, memoConfig, onProgress 
             memoConfig.model,
             systemPrompt,
             `这是第 ${index + 1}/${chunks.length} 段时间线：\n\n${chunks[index]}`,
-            memoConfig
+            memoConfig,
+            agentName
         ));
         onProgress({
             phase: 'summarizing',
@@ -660,7 +723,7 @@ async function recursivelySummarize(agentName, timeline, memoConfig, onProgress 
             mergeRound
         });
         for (let index = 0; index < mergeChunks.length; index++) {
-            next.push(await callSummaryModel(memoConfig.model, mergePrompt, mergeChunks[index], memoConfig));
+            next.push(await callSummaryModel(memoConfig.model, mergePrompt, mergeChunks[index], memoConfig, agentName));
             onProgress({
                 phase: 'merging',
                 phaseLabel: `正在进行第 ${mergeRound} 轮递归合并（${index + 1}/${mergeChunks.length}）`,
@@ -670,7 +733,7 @@ async function recursivelySummarize(agentName, timeline, memoConfig, onProgress 
             });
         }
         if (next.length === summaries.length && next.join('').length >= summaries.join('').length) {
-            return callSummaryModel(memoConfig.model, mergePrompt, mergedInput.slice(0, inputBudget * 3), memoConfig);
+            return callSummaryModel(memoConfig.model, mergePrompt, mergedInput.slice(0, inputBudget * 3), memoConfig, agentName);
         }
         summaries = next;
     }
@@ -768,6 +831,13 @@ function scheduleAutoGenerate(agentName, rawConfig) {
 }
 
 module.exports = {
+    // 仅供单测直打的内部钩子，不属于对外契约，生产代码请勿引用。
+    // 这两个函数是模块私有；而 node-fetch 3.x 为 ESM-only，无法经 require.cache
+    // 拦截，故单测改以回环 HTTP server 实收出站 header 作为断言面。
+    __test__: {
+        get resolveMemoSessionHeader() { return resolveMemoSessionHeader; },
+        get callSummaryModel() { return callSummaryModel; }
+    },
     DEFAULT_CONFIG,
     normalizeConfig,
     configure,
