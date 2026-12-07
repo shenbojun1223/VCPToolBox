@@ -43,10 +43,11 @@
   - `modules/roleDivider.js`
 - **本地新增支撑文件**：
   - `modules/vcpLoop/{rollKeeper,modelOutputGuard,fieldBoundaryDispatch,strictToolFields,historySanitizer,toolPayloadTruncator}.js`
-  - `modules/vcpToolForbiddenReceipt.js`
+  - `modules/vcpToolForbiddenReceipt.js`（已收束 TFR/SingleAttempt 入口门禁与拒绝应答辅助，`chatCompletionHandler.js` 仅保留 4 行薄钩子）
+  - `modules/sourcePrivacyPolicy.js`（已收束 `respondSourcePrivacyFailure` 应答辅助）
 - **回归验收命令**：
   ```powershell
-  node --test tests/roll-keeper.test.cjs tests/roll-keeper-handler.test.cjs tests/modelOutputGuard.test.cjs tests/modelProtocolHandlers.test.cjs tests/fieldBoundaryDispatch.test.js tests/historySanitizer.test.js tests/nextPromptToolScope.test.cjs tests/roleDividerEscapeBoundary.test.cjs tests/mergeUpstreamRetention.test.js
+  node --test tests/roll-keeper.test.cjs tests/roll-keeper-handler.test.cjs tests/modelOutputGuard.test.cjs tests/modelProtocolHandlers.test.cjs tests/fieldBoundaryDispatch.test.js tests/historySanitizer.test.js tests/nextPromptToolScope.test.cjs tests/roleDividerEscapeBoundary.test.cjs tests/mergeUpstreamRetention.test.js tests/chatControlGateThinHook.test.js
   ```
 - **中长期减负策略**：将分散在 `streamHandler.js` 与 `nonStreamHandler.js` 中的零碎 hunk 逐步收束到 `modules/vcpLoop/runtimeHooks.js`，官方原文件仅保留极薄挂点。
 
@@ -92,14 +93,14 @@
   - 通用 stdio 插件增量 JSON 首包解析与同步退出前 stdout/stderr drain 门禁（保护 `ServerProjectForge`、`PowerShellExecutor` 及全部异步插件）
   - 热重载保护常驻 `service`/`hybridservice` 插件不被误杀
 - **涉及官方热点文件**：
-  - `WebSocketServer.js`（仅保留分布式来源 IP 路由块）
+  - `WebSocketServer.js`（仅保留 3 行 `distributedToolRouter` 接线薄钩子，对上游净差异仅 +6 行）
   - `Plugin.js`（多提供者 Failover、热重载常驻保护、stdio 增量与 close-gate）
-- **本地新增支撑文件**：`modules/incrementalJsonObjectParser.js`
+- **本地新增支撑文件**：`modules/distributedToolRouter.js`、`modules/incrementalJsonObjectParser.js`
 - **回归验收命令**：
   ```powershell
   node --test tests/distributedToolSourceRouting.test.js tests/distributedReconnectAndHeartbeat.test.js tests/plugin-hot-reload-resident-service.test.js tests/plugin-stdout-close-gate.test.js tests/plugin-stdout-incremental.test.js
   ```
-- **中长期减负策略**：将 `WebSocketServer.js` 分布式路由抽离至独立 `modules/distributedToolRouter.js` 并评估提 PR 给上游；关注上游 `Plugin.js` 若补齐 `close` 阶段 drain 门禁即可进一步收薄。
+- **中长期减负策略**：`modules/distributedToolRouter.js` 已于 2026-12-08 完成薄钩子抽离，后续可直接评估上捐上游 PR；关注上游 `Plugin.js` 若补齐 `close` 阶段 drain 门禁即可进一步收薄。
 
 ---
 
@@ -133,7 +134,7 @@
 - **涉及官方文件**：
   - `Plugin/OneRing/{OneRing.js,OneRingMemo.js,OneRingConfig.json,OneRingServerInferredTimeline.js,plugin-manifest.json}`
   - `Plugin/MemoryThinkingTray/MemoryThinkingTray.js`
-  - `Plugin/RAGDiaryPlugin/{RAGDiaryPlugin.js,RAGConfigManager.js,RerankService.js,TDBPlaceholderProcessor.js}`
+  - `Plugin/RAGDiaryPlugin/{RAGDiaryPlugin.js,ContextBridge.js,RAGConfigManager.js,RerankService.js,TDBPlaceholderProcessor.js}`（含 `ContextBridge.retrieveDiary` 对 `warped_ann`/`degraded` 降级拒止与标签修正）
   - `Plugin/LightMemo/{LightMemo.js,nativeQuery.js,plugin-manifest.json}`
 - **本地新增支撑文件**：`modules/sourcePrivacyPolicy.js`、`modules/memoryTrayMemoProvenance.js`、`modules/jevMemoryReranker.js`、`Plugin/RAGDiaryPlugin/GroupPresentationOrder.js`
 - **回归验收命令**：
@@ -206,11 +207,11 @@
 
 | 优先级 | 能力项 | 涉及官方文件 | 现状备注 |
 |---|---|---|---|
-| P1 | 优雅关机 HTTP 连接 Drain（Phase 2/7）与 `/v1/human/tool` 不触发 IP 封禁 | `server.js` | 通用稳定性修复，与官方方向一致 |
+| P1 | 优雅关机 HTTP 连接 Drain（Phase 2/7，含 Node 22 `socket.closed` 竞态修复）与 `/v1/human/tool` 不触发 IP 封禁 | `server.js` | 通用稳定性修复，已补齐 5/5 单测验证 |
 | P1 | `VCPLog` 与 `pluginBridgeRegistry` 敏感字段/密码脱敏 | `Plugin/VCPLog/VCPLog.js`, `modules/pluginBridgeRegistry.js` | 通用安全加固，已有单测 |
 | P1 | `ToolCallRecordQuery` 支持 `caller=all/*` 与精确 ID 跨署名查询 | `Plugin/ToolCallRecordQuery/` | 通用排障增强，已有单测 |
 | P2 | 热重载保护常驻 Service/HybridService 不被误杀 | `Plugin.js` | 独立 30 行逻辑，已有单测 |
-| P2 | 双机多节点分布式路由 & 多提供者 Failover | `WebSocketServer.js`, `Plugin.js` | 建议先抽 `modules/distributedToolRouter.js` 再提 PR |
+| P2 | 双机多节点分布式路由 & 多提供者 Failover | `WebSocketServer.js`, `modules/distributedToolRouter.js`, `Plugin.js` | `distributedToolRouter.js` 已抽离完成，可按需提 PR |
 | P3 | `streamHandler.js` 全请求统一 Keepalive（或评估回归官方三段式） | `modules/handlers/streamHandler.js` | 合并高频撞击点，需与上游统一方案 |
 
 ---
