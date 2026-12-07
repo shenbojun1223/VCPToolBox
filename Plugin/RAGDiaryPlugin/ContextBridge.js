@@ -114,15 +114,6 @@ function createContextBridge(self) {
             return self._getEmbeddingFromCacheOnly(text, contextRole);
         },
 
-        // Exact live entry with detached provenance; never generates embeddings.
-        // Optional module loading stays inside the fail-open method boundary.
-        getEmbeddingRecordFromCache(text) {
-            try {
-                return require('../../modules/vcpLoop/gravityCacheRecord')
-                    .readGravityCacheRecord(self.cacheManager, text);
-            } catch { return null; }
-        },
-
         /**
          * 从 RAGDiaryPlugin 的 embedding 文本索引中按高阈值模糊匹配缓存向量（不触发 API）。
          * 主要供 ContextFoldingV2 在 RAG 主链路之后复用近似相同的最新 AI 向量。

@@ -97,8 +97,7 @@ function fixture(kind = 'normal', stream = true, retryFetch, globals = {}) {
   };
   const mocks = { '../../vcpInfoHandler.js': {}, '../roleDivider.js': {},
     '../vcpLoop/rollKeeper': { createRollKeeper: () => ({ evaluate: () => null, record() {}, reset() {} }) },
-    '../vcpLoop/toolPayloadTruncator.js': { truncateToolPayload: x => x },
-    '../vcpLoop/safeGravityProjection.js': { safeGravityProjection: async x => x } };
+    '../vcpLoop/toolPayloadTruncator.js': { truncateToolPayload: x => x } };
   const Handler = load('modules/handlers/' + (stream ? 'streamHandler' : 'nonStreamHandler') + '.js', mocks, globals);
   const first = response(200);
   const json = JSON.stringify({ choices: [{ message: { content } }] });

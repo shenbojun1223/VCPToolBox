@@ -2793,32 +2793,12 @@ class RAGDiaryPlugin {
 
         const sanitizedToolContent = this._stripEmoji(this._stripHtml(toolContentForVector));
 
-        // 2. Reuse the same three vector requests. Source descriptions belong
-        // only to this refresh invocation, never to the plugin singleton.
-        const gravitySources = { goal:null, payload:null };
-        let sourceCaptureOpen = true;
-        let captureSources = false;
-        try { captureSources = typeof contextData.onGravityVectors === 'function'; }
-        catch { /* Optional handoff cannot prevent RAG refresh. */ }
-        const sourceOptions = key => captureSources ? {
-            onResultMetadata: record => {
-                if (!sourceCaptureOpen) return;
-                try { gravitySources[key] = structuredClone(record); }
-                catch { gravitySources[key] = null; }
-            }
-        } : undefined;
-        let userVector, aiVector, toolVector;
-        try {
-            [userVector, aiVector, toolVector] = await Promise.all([
-                sanitizedUserContent
-                    ? this.getSingleEmbeddingCached(sanitizedUserContent, { ...sourceOptions('goal'), contextRole: 'user' }) : null,
-                sanitizedAiContent ? this.getSingleEmbeddingCached(sanitizedAiContent, { contextRole: 'assistant' }) : null,
-                sanitizedToolContent
-                    ? this.getSingleEmbeddingCached(sanitizedToolContent, { ...sourceOptions('payload'), contextRole: 'tool' }) : null
-            ]);
-        } finally {
-            sourceCaptureOpen = false;
-        }
+        // 2. 并行获取所有向量
+        const [userVector, aiVector, toolVector] = await Promise.all([
+            sanitizedUserContent ? this.getSingleEmbeddingCached(sanitizedUserContent, { contextRole: 'user' }) : null,
+            sanitizedAiContent ? this.getSingleEmbeddingCached(sanitizedAiContent, { contextRole: 'assistant' }) : null,
+            sanitizedToolContent ? this.getSingleEmbeddingCached(sanitizedToolContent, { contextRole: 'tool' }) : null
+        ]);
 
         // 3. 按动态权重合并向量
         const config = this.ragParams?.RAGDiaryPlugin || {};
@@ -2855,95 +2835,6 @@ class RAGDiaryPlugin {
             dynamicK: metadata.k || 5,
             timeRanges: this.timeParser.parse(combinedSanitizedContext), // ✅ 基于组合后的上下文重新解析时间
         });
-
-        // Optional request-local handoff. Never store on the plugin singleton,
-        // attach to messages, or make another embedding request for this purpose.
-        // Existing getSingleEmbeddingCached may use fuzzy aliases: provenance
-        // remains UNKNOWN until a separately verified source contract exists.
-        try {
-            if (typeof contextData.onGravityVectors === 'function' &&
-                typeof refreshedContent === 'string' && refreshedContent.trim() &&
-                typeof originalUserQuery === 'string' &&
-                typeof toolResultsText === 'string') {
-                const copyVector = vector => {
-                    if (!Array.isArray(vector) && !(vector instanceof Float32Array) &&
-                        !(vector instanceof Float64Array)) return null;
-                    if (!vector.length || vector.length > 4096) return null;
-                    let energy = 0;
-                    for (const value of vector) {
-                        if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-                        energy += value * value;
-                    }
-                    if (!Number.isFinite(energy) || energy <= 1e-20) return null;
-                    return Array.from(vector);
-                };
-                const hash = text => crypto.createHash('sha256').update(text).digest('hex');
-                const goal = copyVector(userVector);
-                const payload = copyVector(toolVector);
-                // Whitelist descriptions and recheck against the actual vectors
-                // exported AFTER retrieval. Mutation since generation loses provenance.
-                const describeSource = (record, text, vector) => {
-                    const unknown = { source:'unknown', spaceVerified:false, foldEligible:false };
-                    try {
-                        const generation = record?.generation;
-                        if (!vector || record?.schema !== 'embedding-cache-result-v1' ||
-                            !['cache','pending','generated','fuzzy'].includes(record.route) ||
-                            generation?.schema !== 'embedding-generation-metadata-v1' ||
-                            !['generated-single','generated-chunk-merge','fuzzy-reuse'].includes(generation.source) ||
-                            record.source !== generation.source ||
-                            generation.textHash !== hash(text.trim()) ||
-                            generation.vectorHash !== hash(JSON.stringify(vector)))
-                            return unknown;
-                        const modelName = value => typeof value === 'string' &&
-                            value.length > 0 && value.length <= 256 ? value : null;
-                        const count = value => Number.isSafeInteger(value) &&
-                            value >= 0 && value <= 1000000 ? value : null;
-                        const fuzzy = generation.source === 'fuzzy-reuse';
-                        return {
-                            source:generation.source,
-                            route:record.route,
-                            textHash:generation.textHash,
-                            vectorHash:generation.vectorHash,
-                            dimension:vector.length,
-                            chunkCount:count(generation.chunkCount),
-                            usableChunks:count(generation.usableChunks),
-                            fullCoverage:!fuzzy && generation.fullCoverage === true,
-                            modelDeclarationsConsistent:!fuzzy &&
-                                generation.modelDeclarationsConsistent === true,
-                            requestedModel:fuzzy ? null : modelName(generation.requestedModel),
-                            responseModel:fuzzy ? null : modelName(generation.responseModel),
-                            spaceVerified:false,
-                            foldEligible:false
-                        };
-                    } catch { return unknown; }
-                };
-                const goalSource = describeSource(gravitySources.goal, sanitizedUserContent, goal);
-                const payloadSource = describeSource(gravitySources.payload, sanitizedToolContent, payload);
-                const pending = contextData.onGravityVectors({
-                    version: 'rag-refresh-vectors-v1',
-                    source: 'current-refresh',
-                    provenance: 'unknown',
-                    foldEligible: false,
-                    bindings: {
-                        userRawHash: hash(originalUserQuery),
-                        toolResultsRawHash: hash(toolResultsText)
-                    },
-                    goal: {
-                        vector: goal,
-                        textHash: hash(sanitizedUserContent),
-                        transform: 'sanitizeForEmbedding:user',
-                        provenance: goalSource
-                    },
-                    payload: {
-                        vector: payload,
-                        textHash: hash(sanitizedToolContent),
-                        transform: 'refreshRagBlock:tool-cleanup',
-                        provenance: payloadSource
-                    }
-                });
-                if (pending && typeof pending.catch === 'function') pending.catch(() => {});
-            }
-        } catch { /* Optional handoff must not change RAG success or continuation. */ }
 
         // 6. 返回完整的、带有新元数据的新区块文本
         return refreshedContent;

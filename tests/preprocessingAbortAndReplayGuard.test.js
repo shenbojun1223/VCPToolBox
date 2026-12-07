@@ -370,7 +370,6 @@ test('RAGDiaryPlugin.getSingleEmbeddingCached isolates concurrent callers on abo
     abortA.abort();
     await assert.rejects(() => callerA, err => err?.name === 'AbortError');
     assert.equal(passedOptions?.signal, undefined, 'shared producer must not inherit caller cancellation');
-    assert.equal(typeof passedOptions?.onResultMetadata, 'function', 'provenance capture is independent of cancellation');
 
     releaseApi.resolve([0.25, 0.75]);
     const vecB = await callerB;

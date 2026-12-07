@@ -1,6 +1,5 @@
 'use strict';
 
-const crypto = require('crypto');
 const { chunkText, getTokenCount } = require('../../TextChunker.js');
 const { projectContextEmbeddingInput } = require('../../modules/contextEmbeddingInput');
 const { getEmbeddingsBatch } = require('../../EmbeddingUtils.js');
@@ -19,17 +18,11 @@ async function getSingleEmbedding(host, text, options = {}) {
 
     const apiKey = process.env.API_Key;
     const apiUrl = process.env.API_URL;
+
     if (!apiKey || !apiUrl) {
         console.error('[RAGDiaryPlugin] Embedding API credentials not configured (API_Key / API_URL).');
         return null;
     }
-
-    // Optional provenance must not alter generation or legacy return values.
-    let observer = null;
-    try {
-        if (typeof options?.onResultMetadata === 'function')
-            observer = options.onResultMetadata;
-    } catch { /* Invalid optional observer means no metadata. */ }
 
     try {
         const normalizedText = String(text).trim();
@@ -38,6 +31,7 @@ async function getSingleEmbedding(host, text, options = {}) {
             console.error('[RAGDiaryPlugin] getSingleEmbedding: text became empty after chunking.');
             return null;
         }
+
         if (chunks.length > 1) {
             console.warn(
                 `[RAGDiaryPlugin] getSingleEmbedding: input exceeds safe embedding window; ` +
@@ -45,12 +39,14 @@ async function getSingleEmbedding(host, text, options = {}) {
             );
         }
 
-        let chunkMetadata = null;
+        // 🌟 统一调用 EmbeddingUtils：自动享受模型容灾链、并发批量、token 精确切分、429 退避。
+        // 对超长用户/AI 上下文，先按 TextChunker 的 safeMaxTokens 切分，再对各 chunk 向量做 token 加权平均，
+        // 避免单条 6800+ token 文本被 EmbeddingUtils 直接跳过导致 RAG 查询向量为 null。
         const results = await getEmbeddingsBatch(chunks, {
-            apiUrl, apiKey,
+            apiUrl,
+            apiKey,
             ...(options?.signal ? { signal: options.signal } : {}),
-            ...(typeof options?.onBatchComplete === 'function' ? { onBatchComplete: options.onBatchComplete } : {}),
-            ...(observer ? { onResultMetadata: records => { chunkMetadata = records; } } : {})
+            ...(typeof options?.onBatchComplete === 'function' ? { onBatchComplete: options.onBatchComplete } : {})
         });
         const weights = chunks.map(chunk => Math.max(
             1,
@@ -61,64 +57,6 @@ async function getSingleEmbedding(host, text, options = {}) {
         if (!vector) {
             console.error('[RAGDiaryPlugin] getSingleEmbedding: EmbeddingUtils returned no usable vectors for the input text/chunks.');
         }
-
-        // Report what was actually merged, never certify semantic completeness
-        // or embedding-space identity from a model name or dimension alone.
-        try {
-            if (observer && vector) {
-                const valid = value => (Array.isArray(value) ||
-                    value instanceof Float32Array || value instanceof Float64Array) &&
-                    value.length > 0 && value.length <= 4096 &&
-                    Array.from(value).every(n => typeof n === 'number' && Number.isFinite(n)) &&
-                    Array.from(value).some(n => n !== 0);
-                if (valid(vector)) {
-                    const dimension = vector.length;
-                    let usableChunks = 0, describedChunks = 0;
-                    let requestedModel = null, responseModel = null;
-                    let consistentModels = true;
-                    for (let i = 0; i < chunks.length; i++) {
-                        const chunkVector = results[i];
-                        if (!valid(chunkVector) || chunkVector.length !== dimension) continue;
-                        usableChunks++;
-                        const item = chunkMetadata?.[i];
-                        const validName = name => typeof name === 'string' &&
-                            name.trim().length > 0 && name.length <= 256;
-                        if (item?.schema !== 'embedding-result-metadata-v1' ||
-                            item.source !== 'api-response' ||
-                            item.indexBinding !== 'explicit-unique' ||
-                            item.dimension !== dimension ||
-                            !validName(item.requestedModel) || !validName(item.responseModel))
-                            continue;
-                        describedChunks++;
-                        if (describedChunks === 1) {
-                            requestedModel = item.requestedModel;
-                            responseModel = item.responseModel;
-                        } else if (requestedModel !== item.requestedModel ||
-                            responseModel !== item.responseModel) consistentModels = false;
-                    }
-                    const fullCoverage = results.length === chunks.length &&
-                        usableChunks === chunks.length;
-                    const modelDeclarationsConsistent = fullCoverage &&
-                        describedChunks === chunks.length && consistentModels;
-                    const hash = value => crypto.createHash('sha256').update(value).digest('hex');
-                    const metadata = {
-                        schema: 'embedding-generation-metadata-v1',
-                        source: chunks.length === 1 ? 'generated-single' : 'generated-chunk-merge',
-                        textHash: hash(normalizedText),
-                        vectorHash: hash(JSON.stringify(Array.from(vector))),
-                        dimension, chunkCount: chunks.length, usableChunks,
-                        describedChunks, fullCoverage,
-                        modelDeclarationsConsistent,
-                        requestedModel: modelDeclarationsConsistent ? requestedModel : null,
-                        responseModel: modelDeclarationsConsistent ? responseModel : null,
-                        spaceVerified: false,
-                        foldEligible: false
-                    };
-                    const pending = observer(metadata);
-                    if (pending && typeof pending.catch === 'function') pending.catch(() => {});
-                }
-            }
-        } catch { /* Metadata failure must not discard a generated vector. */ }
         return vector || null;
     } catch (error) {
         if (error?.name === 'AbortError' || options?.signal?.aborted) {
@@ -262,49 +200,14 @@ async function getSingleEmbeddingCached(host, text, options = {}) {
     const normalizedText = projectContextEmbeddingInput(text, options?.contextRole);
     if (!normalizedText) return null;
     const cacheKey = host.cacheManager.generateKey({ text: normalizedText });
-    const hash = value => crypto.createHash('sha256').update(value).digest('hex');
-    const describe = (vector, metadata, route) => {
-        try {
-            if (typeof options?.onResultMetadata !== 'function') return;
-            let generation = null;
-            if (metadata?.schema === 'embedding-generation-metadata-v1' && vector &&
-                metadata.textHash === hash(normalizedText) &&
-                metadata.vectorHash === hash(JSON.stringify(Array.from(vector))) &&
-                ['generated-single','generated-chunk-merge','fuzzy-reuse'].includes(metadata.source)) {
-                generation = structuredClone(metadata);
-            }
-            const pending = options.onResultMetadata({
-                schema:'embedding-cache-result-v1',
-                route,
-                source:generation?.source || 'unknown',
-                generation,
-                spaceVerified:false,
-                foldEligible:false
-            });
-            if (pending && typeof pending.catch === 'function') pending.catch(() => {});
-        } catch { /* Optional descriptions cannot change vector return values. */ }
-    };
-    const readEntry = () => typeof host.cacheManager.getWithMetadata === 'function'
-        ? host.cacheManager.getWithMetadata('embedding', cacheKey)
-        : {value:host.cacheManager.get('embedding', cacheKey), metadata:null};
-    const entry = readEntry();
-    if (entry?.value) {
+    const cached = host.cacheManager.get('embedding', cacheKey);
+    if (cached) {
         host._rememberEmbeddingText(cacheKey, normalizedText);
-        describe(entry.value, entry.metadata, 'cache');
-        return entry.value;
+        return cached;
     }
 
     if (host.pendingEmbeddingRequests.has(cacheKey)) {
-        // Keep Promise<vector> compatibility. Reuse only metadata attached
-        // to the same still-live value; eviction never triggers regeneration.
-        const vector = await awaitWithSignal(host.pendingEmbeddingRequests.get(cacheKey));
-        let metadata = null;
-        try {
-            const completed = readEntry();
-            if (completed?.value === vector) metadata = completed.metadata;
-        } catch { /* Unknown provenance on failed metadata lookup. */ }
-        describe(vector, metadata, 'pending');
-        return vector;
+        return await awaitWithSignal(host.pendingEmbeddingRequests.get(cacheKey));
     }
 
     // 🌟 最小修复：精确缓存未命中时，在 API 前尝试高阈值 fuzzy 复用。
@@ -312,57 +215,32 @@ async function getSingleEmbeddingCached(host, text, options = {}) {
     // 避免 RAG 主链路与 DynamicFold 对同一段 AI 发言重复向量化。
     const fuzzyMatch = host._findFuzzyEmbeddingFromCache(normalizedText);
     if (fuzzyMatch && fuzzyMatch.vector) {
-        let metadata = null;
-        try {
-            metadata = {
-                schema:'embedding-generation-metadata-v1',
-                source:'fuzzy-reuse',
-                textHash:hash(normalizedText),
-                vectorHash:hash(JSON.stringify(Array.from(fuzzyMatch.vector))),
-                fullCoverage:false, spaceVerified:false, foldEligible:false
-            };
-        } catch { /* Preserve legacy reuse if optional metadata is unavailable. */ }
-        host.cacheManager.set('embedding', cacheKey, fuzzyMatch.vector, metadata);
+        host.cacheManager.set('embedding', cacheKey, fuzzyMatch.vector);
         host._rememberEmbeddingText(cacheKey, normalizedText);
         console.log(
             `[RAGDiaryPlugin] Fuzzy embedding cache hit: ` +
             `sim=${fuzzyMatch.similarity.toFixed(4)}, len=${normalizedText.length}/${fuzzyMatch.length}`
         );
-        describe(fuzzyMatch.vector, metadata, 'fuzzy');
         return fuzzyMatch.vector;
     }
 
-    // Shared generation survives caller detach; publish before invoking the producer.
-    let generatedMetadata = null;
-    let captureOpen = true;
-    // Register the pending promise before invoking the producer, including
-    // synchronous fixture failures. Keep the public Promise<vector> shape.
-    const requestPromise = Promise.resolve().then(async () => {
+    // 共享单飞请求不绑定单个调用方的取消信号：调用侧通过 awaitWithSignal 0ms 脱钩，
+    // 在途向量请求继续静默收割入库供重发/模糊匹配复用，同时避免误杀搭便车的并发请求。
+    const requestPromise = (async () => {
         try {
-            const vector = await host.getSingleEmbedding(normalizedText, {
-                onResultMetadata: metadata => {
-                    if (!captureOpen) return;
-                    try { generatedMetadata = structuredClone(metadata); }
-                    catch { generatedMetadata = null; }
-                }
-            });
-            captureOpen = false;
+            const vector = await host.getSingleEmbedding(normalizedText);
             if (vector) {
-                host.cacheManager.set('embedding', cacheKey, vector, generatedMetadata);
+                host.cacheManager.set('embedding', cacheKey, vector);
                 host._rememberEmbeddingText(cacheKey, normalizedText);
             }
             return vector;
         } finally {
-            captureOpen = false;
-            if (host.pendingEmbeddingRequests.get(cacheKey) === requestPromise)
-                host.pendingEmbeddingRequests.delete(cacheKey);
+            host.pendingEmbeddingRequests.delete(cacheKey);
         }
-    });
+    })();
 
     host.pendingEmbeddingRequests.set(cacheKey, requestPromise);
-    const vector = await awaitWithSignal(requestPromise);
-    describe(vector, generatedMetadata, 'generated');
-    return vector;
+    return await awaitWithSignal(requestPromise);
 }
 
 function _rememberEmbeddingText(host, cacheKey, normalizedText) {

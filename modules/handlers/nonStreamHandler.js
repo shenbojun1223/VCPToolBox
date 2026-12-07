@@ -682,31 +682,11 @@ class NonStreamHandler {
           (k === 'url' || k === 'image_url') && typeof v === 'string' && v.startsWith('data:') ? "[Omitted]" : v
         );
 
-        // Request-local, round-local handoff; never append vectors to messages.
-        let gravityHandoff = null;
         if (RAGMemoRefresh) {
-          let gravityReceiver = null;
-          try {
-            if (process.env.VCP_GRAVITY_SHADOW === 'true' ||
-                process.env.VCP_GRAVITY_ENABLED === 'true') {
-              const { createGravityVectorReceiver } = require('../vcpLoop/gravityVectorReceiver.js');
-              const { findLastRealUserMessage } = require('../messageProcessor.js');
-              gravityReceiver = createGravityVectorReceiver({
-                userText: findLastRealUserMessage(currentMessagesForNonStreamLoop).rawContent,
-                toolResultsText: toolResultsTextForRAG
-              });
-            }
-          } catch { /* Optional receiver initialization cannot stop refresh. */ }
-          try {
-            currentMessagesForNonStreamLoop = await _refreshRagBlocksIfNeeded(currentMessagesForNonStreamLoop, {
-              lastAiMessage: currentAIContentForLoop,
-              toolResultsText: toolResultsTextForRAG,
-              ...(gravityReceiver ? { onGravityVectors: gravityReceiver.accept } : {})
-            }, pluginManager, DEBUG_MODE);
-          } finally {
-            try { gravityHandoff = gravityReceiver ? gravityReceiver.finish() : null; }
-            catch { gravityHandoff = null; }
-          }
+          currentMessagesForNonStreamLoop = await _refreshRagBlocksIfNeeded(currentMessagesForNonStreamLoop, {
+            lastAiMessage: currentAIContentForLoop,
+            toolResultsText: toolResultsTextForRAG
+          }, pluginManager, DEBUG_MODE);
         }
 
         const modelResultGroups = [
@@ -730,34 +710,17 @@ class NonStreamHandler {
           payloadForLoop = truncateToolPayload(content, { toolNames: calls.map(call => call.name), exempt: calls.some(call => call.markHistory) });
           currentMessagesForNonStreamLoop.push({ role: 'user', content: payloadForLoop });
         }
-        // 🌟 GravityStub V2：组装期语义引力场可逆投影（纯内存切片，零磁盘污染）
-        // GRAVITY_SAFETY_BEGIN
-        let messagesForUpstream = currentMessagesForNonStreamLoop;
-        try {
-          const { safeGravityProjection } = require('../vcpLoop/safeGravityProjection.js');
-          messagesForUpstream = await safeGravityProjection(currentMessagesForNonStreamLoop, {
-            pluginManager, latestPayload: payloadForLoop, recursionDepth,
-            gravityHandoff,
-            gravityRawToolResults: toolResultsTextForRAG,
-            debugMode: DEBUG_MODE, signal: abortController?.signal
-          });
-        } catch {
-          // Even failure to load the safety module must not break tool continuation.
-          messagesForUpstream = currentMessagesForNonStreamLoop;
-        }
-        // GRAVITY_SAFETY_END
-
-        // Recheck cancellation after awaited tool execution and projection.
+        // Recheck cancellation after awaited tool execution.
         if (abortController?.signal.aborted || res.writableEnded || res.destroyed) {
           break;
         }
 
-        const loopBudgetNotice = checkLoopBudget(messagesForUpstream);
+        const loopBudgetNotice = checkLoopBudget(currentMessagesForNonStreamLoop);
         if (loopBudgetNotice) {
           conversationHistoryForClient.push(loopBudgetNotice);
           break;
         }
-        const recursionBody = { ...originalBody, messages: messagesForUpstream, stream: false };
+        const recursionBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
         const recursionReadResult = await readNonStreamResponseWithSemanticRetry({
           fetchResponse: () => fetchNonStreamCompletion(recursionBody, `tool_loop_depth_${recursionDepth}`),
           retries: isClaudeBridgeModel(recursionBody.model) ? 1 : apiRetries,

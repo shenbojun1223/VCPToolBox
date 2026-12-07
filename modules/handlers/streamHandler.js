@@ -1173,31 +1173,11 @@ class StreamHandler {
         (k === 'url' || k === 'image_url') && typeof v === 'string' && v.startsWith('data:') ? "[Omitted]" : v
       );
 
-      // Request-local, round-local handoff; never append vectors to messages.
-      let gravityHandoff = null;
       if (RAGMemoRefresh) {
-        let gravityReceiver = null;
-        try {
-          if (process.env.VCP_GRAVITY_SHADOW === 'true' ||
-              process.env.VCP_GRAVITY_ENABLED === 'true') {
-            const { createGravityVectorReceiver } = require('../vcpLoop/gravityVectorReceiver.js');
-            const { findLastRealUserMessage } = require('../messageProcessor.js');
-            gravityReceiver = createGravityVectorReceiver({
-              userText: findLastRealUserMessage(currentMessagesForLoop).rawContent,
-              toolResultsText: toolResultsTextForRAG
-            });
-          }
-        } catch { /* Optional receiver initialization cannot stop refresh. */ }
-        try {
-          currentMessagesForLoop = await _refreshRagBlocksIfNeeded(currentMessagesForLoop, {
-            lastAiMessage: currentAIContentForLoop,
-            toolResultsText: toolResultsTextForRAG,
-            ...(gravityReceiver ? { onGravityVectors: gravityReceiver.accept } : {})
-          }, pluginManager, DEBUG_MODE);
-        } finally {
-          try { gravityHandoff = gravityReceiver ? gravityReceiver.finish() : null; }
-          catch { gravityHandoff = null; }
-        }
+        currentMessagesForLoop = await _refreshRagBlocksIfNeeded(currentMessagesForLoop, {
+          lastAiMessage: currentAIContentForLoop,
+          toolResultsText: toolResultsTextForRAG
+        }, pluginManager, DEBUG_MODE);
       }
 
       const modelResultGroups = [
@@ -1232,23 +1212,6 @@ class StreamHandler {
         } catch (e) { }
       }
 
-      // 🌟 GravityStub V2：组装期语义引力场可逆投影（纯内存切片，零磁盘污染）
-      // GRAVITY_SAFETY_BEGIN
-      let messagesForUpstream = currentMessagesForLoop;
-      try {
-        const { safeGravityProjection } = require('../vcpLoop/safeGravityProjection.js');
-        messagesForUpstream = await safeGravityProjection(currentMessagesForLoop, {
-          pluginManager, latestPayload: payloadForLoop, recursionDepth,
-          gravityHandoff,
-          gravityRawToolResults: toolResultsTextForRAG,
-          debugMode: DEBUG_MODE, signal: abortController?.signal
-        });
-      } catch {
-        // Even failure to load the safety module must not break tool continuation.
-        messagesForUpstream = currentMessagesForLoop;
-      }
-      // GRAVITY_SAFETY_END
-
       // Tool execution and projection may yield while the user cancels.
       // Do not invoke another upstream request after cancellation or disconnect.
       if (abortController?.signal.aborted || res.writableEnded || res.destroyed) {
@@ -1260,7 +1223,7 @@ class StreamHandler {
       throwIfAborted(abortController.signal);
       if (res.writableEnded || res.destroyed) { rollKeeper.reset(); return; }
 
-      const loopBody = prepareLoopRequest(roundStartIndex, messagesForUpstream);
+      const loopBody = prepareLoopRequest(roundStartIndex, currentMessagesForLoop);
       if (!loopBody) { completed = false; break; }
       const nextAiAPIResponse = await fetchWithRetry(
         `${apiUrl}/v1/chat/completions`,
