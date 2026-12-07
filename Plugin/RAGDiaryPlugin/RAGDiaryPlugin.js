@@ -27,6 +27,10 @@ const GroupPresentationOrder = require('./GroupPresentationOrder.js');
 const BM25QueryOptimizer = require('./BM25QueryOptimizer.js');
 const { projectContextEmbeddingInput } = require('../../modules/contextEmbeddingInput');
 const {
+    JEV_RERANK_MODES,
+    normalizeJevRerankMode
+} = require('../../modules/jevMemoryReranker');
+const {
     findLastRealUserMessage,
     isBetaSystemUserText,
     isMetaThinkingV3Message,
@@ -2490,6 +2494,9 @@ class RAGDiaryPlugin {
         const match = jevMatch || rerankMatch;
         const plus = jevMatch ? jevMatch[2] : rerankMatch?.[1];
         const useJev = !!jevMatch || this.rerankConfig.useJev === true;
+        const jevMode = useJev
+            ? normalizeJevRerankMode(this.rerankConfig?.jevMode)
+            : null;
         const preset = jevMatch?.[1] || null;
         const configuredPrompt = preset ? this.rerankConfig.jevPrompts?.[preset] : null;
         return {
@@ -2499,6 +2506,7 @@ class RAGDiaryPlugin {
             rrfAlpha: plus ? (plus.length > 1
                 ? Math.max(0, Math.min(1, Number(plus.slice(1)))) : 0.5) : null,
             useJev,
+            jevMode,
             jevPreset: preset,
             jevPrompt: configuredPrompt || this.rerankConfig.jevPrompt,
             missingPreset: !!preset && !configuredPrompt
@@ -3038,7 +3046,8 @@ class RAGDiaryPlugin {
         const useRiverMemo = true;
 
         const rankOptions = this._parseRerankModifiers(modifiers);
-        const { useRerank, useRerankPlus, useJev, jevPrompt, jevPreset } = rankOptions;
+        const { useRerank, useRerankPlus, useJev, jevMode, jevPrompt, jevPreset } = rankOptions;
+        const useJevNoul = useRerank && useJev && jevMode === JEV_RERANK_MODES.NOUL;
         let rrfAlpha = rankOptions.rrfAlpha;
         let fusionOmega = null;
         if (rankOptions.missingPreset) {
@@ -3128,7 +3137,9 @@ class RAGDiaryPlugin {
         let riverMemoInfoForBroadcast = null;
         let riverMemoAlreadyRanked = false;
         let nativeParallelRanked = false;
+        // Noul 模式通过 JS 分块并发对 RiverMemo 候选池统一独立打分，旁路仅支持 Choice 的 Rust HTTP 通道。
         const useGreenLane = useRerankPlus
+            && !useJevNoul
             && this.vectorDBManager?.config?.nativeRiverQueryEnabled === true
             && typeof this.vectorDBManager?.executeExternalRerank === 'function'
             && typeof this.vectorDBManager?.nativeKnowledgeRuntime?.executeExternalRerank === 'function';
@@ -3153,7 +3164,7 @@ class RAGDiaryPlugin {
                 }
             );
         })().then(value => ({ value }), error => ({ error })) : null;
-        const useNativeParallelRank = !useGreenLane && useRerankPlus
+        const useNativeParallelRank = !useGreenLane && !useJevNoul && useRerankPlus
             && !useTime && !useBM25 && !useTimeDecay
             && !requestCache?.riverThinking
             && typeof this.vectorDBManager?.executeParallelRerank === 'function'
@@ -3790,6 +3801,7 @@ class RAGDiaryPlugin {
         if (truncateThreshold > 0 && finalResultsForBroadcast && finalResultsForBroadcast.length > 0) {
             const beforeCount = finalResultsForBroadcast.length;
             finalResultsForBroadcast = finalResultsForBroadcast.filter(r => {
+                if (r.rerank_failed === true) return false;
                 const score = r.rerank_score ?? r.score ?? 0;
                 return score >= truncateThreshold;
             });
@@ -3865,6 +3877,7 @@ class RAGDiaryPlugin {
                     riverMemo: riverMemoInfoForBroadcast,
                     useRerank: useRerank,
                     useJevRerank: useRerank && useJev,
+                    jevRerankMode: useRerank && useJev ? jevMode : undefined,
                     jevPreset: useRerank && useJev ? jevPreset : undefined,
                     useRerankPlus: useRerankPlus, // 🌟 Rerank+ (RRF) 模式标识
                     rrfAlpha: rrfAlpha, // 🌟 RRF 权重参数
@@ -5005,9 +5018,14 @@ class RAGDiaryPlugin {
         const ranking = this._parseRerankModifiers(modifiers);
         return this.cacheManager.generateKey({
             ranking: ranking.useRerank ? {
-                fusionVersion: ranking.useRerankPlus ? 'independent-omega-v1' : null,
+                fusionVersion: ranking.useRerankPlus
+                    ? (ranking.useJev && ranking.jevMode === JEV_RERANK_MODES.NOUL
+                        ? 'serial-noul-omega-v1'
+                        : 'independent-omega-v1')
+                    : null,
                 nativeRiverQueryEnabled: this.vectorDBManager?.config?.nativeRiverQueryEnabled === true,
                 useJev: ranking.useJev,
+                jevMode: ranking.useJev ? ranking.jevMode : null,
                 promptHash: ranking.useJev ? crypto.createHash('sha256')
                     .update(ranking.jevPrompt || '').digest('hex') : null
             } : null,

@@ -1,6 +1,134 @@
 'use strict';
 
 const axios = require('axios');
+const {
+    JEV_RERANK_MODES,
+    normalizeJevRerankMode,
+    scoreDocumentsWithJevNoul
+} = require('../../modules/jevMemoryReranker');
+
+async function _rerankDocumentsWithJevNoul(host, query, documents, originalK, rrfOptions = null, rankOptions = {}) {
+    if (!Array.isArray(documents) || documents.length === 0) {
+        return [];
+    }
+
+    const maxCandidates = Math.max(
+        1,
+        Math.min(255, Number(host.rerankConfig?.jevMaxChoices) || 255)
+    );
+    const eligibleDocuments = documents.slice(0, maxCandidates);
+    if (documents.length > eligibleDocuments.length) {
+        console.warn(
+            `[RAGDiaryPlugin] Jev noul rerank candidates truncated: ` +
+            `${documents.length} -> ${eligibleDocuments.length} (candidate cap).`
+        );
+    }
+
+    const { scores, scoredCount, chunkCount, failedChunks, errors } = await scoreDocumentsWithJevNoul({
+        jevClient: host.jevClient,
+        task: 'rag_memory_rerank',
+        query,
+        documents: eligibleDocuments,
+        prompt: rankOptions.jevPrompt || host.rerankConfig?.jevPrompt,
+        config: {
+            chunkSize: host.rerankConfig?.jevNoulChunkSize,
+            maxDocumentChars: host.rerankConfig?.jevNoulMaxDocumentChars,
+            concurrency: host.rerankConfig?.jevNoulConcurrency,
+            timeoutMs: host.rerankConfig?.jevNoulTimeoutMs
+        },
+        buildMeta: document => ({
+            source: document?.source,
+            path: document?.fullPath || document?.sourceFile
+        }),
+        logPrefix: '[RAGDiaryPlugin]'
+    });
+
+    if (scoredCount === 0) {
+        console.error(
+            '[RAGDiaryPlugin] Jev noul rerank failed across all chunks; keeping retrieval order:',
+            errors.join('; ') || 'no valid scores'
+        );
+        return documents.slice(0, originalK);
+    }
+
+    const rerankedDocuments = eligibleDocuments
+        .map((document, index) => {
+            const prob = scores[index];
+            const scored = prob !== null;
+            const item = {
+                ...document,
+                jev_mode: JEV_RERANK_MODES.NOUL,
+                rerank_failed: !scored,
+                _jevScored: scored,
+                _jevStableIndex: index
+            };
+            if (scored) {
+                item.rerank_score = prob;
+            } else {
+                delete item.rerank_score;
+                delete item.rerank_rank;
+            }
+            return item;
+        })
+        .sort((left, right) =>
+            (Number(right._jevScored) - Number(left._jevScored))
+            || ((right.rerank_score ?? -1) - (left.rerank_score ?? -1))
+            || (left._jevStableIndex - right._jevStableIndex)
+        );
+
+    let rerankRank = 0;
+    rerankedDocuments.forEach(document => {
+        if (document._jevScored) {
+            rerankRank++;
+            document.rerank_rank = rerankRank;
+        }
+        delete document._jevScored;
+    });
+
+    if (rrfOptions) {
+        const RRF_K = 60;
+        const alpha = rrfOptions.alpha ?? 0.5;
+        rerankedDocuments.forEach(document => {
+            const retrievalRank = document.retrieval_rank
+                || rerankedDocuments.length;
+            const rerankContribution = document.rerank_failed === true
+                ? 0
+                : alpha * (1 / (RRF_K + document.rerank_rank));
+            document.rrf_score =
+                rerankContribution
+                + (1 - alpha) * (1 / (RRF_K + retrievalRank));
+        });
+        rerankedDocuments.sort((left, right) =>
+            (Number(left.rerank_failed === true) - Number(right.rerank_failed === true))
+            || (right.rrf_score - left.rrf_score)
+            || ((right.rerank_score ?? -1) - (left.rerank_score ?? -1))
+            || (left._jevStableIndex - right._jevStableIndex)
+        );
+    }
+
+    rerankedDocuments.forEach(document => {
+        delete document._jevStableIndex;
+    });
+
+    const finalDocuments = rerankedDocuments.slice(0, originalK);
+    const firstScore = Number.isFinite(finalDocuments[0]?.rerank_score)
+        ? finalDocuments[0].rerank_score
+        : null;
+    let maxScore = null;
+    for (const item of finalDocuments) {
+        if (Number.isFinite(item.rerank_score) && (maxScore === null || item.rerank_score > maxScore)) {
+            maxScore = item.rerank_score;
+        }
+    }
+    console.log(
+        `[RAGDiaryPlugin] Jev${rrfOptions ? '+(RRF)' : ''}(noul) rerank completed: ` +
+        `${eligibleDocuments.length} candidates -> ${finalDocuments.length} ` +
+        `(scored=${scoredCount}/${eligibleDocuments.length}, chunks=${chunkCount}, ` +
+        `failedChunks=${failedChunks}, first=${firstScore !== null ? firstScore.toFixed(4) : 'n/a'}, ` +
+        `max=${maxScore !== null ? maxScore.toFixed(4) : 'n/a'}).`
+    );
+    return finalDocuments;
+}
 
 async function _rerankDocumentsWithJev(host, query, documents, originalK, rrfOptions = null, rankOptions = {}) {
     if (
@@ -12,6 +140,11 @@ async function _rerankDocumentsWithJev(host, query, documents, originalK, rrfOpt
             '[RAGDiaryPlugin] Jev advanced rerank is enabled, but the shared JevClient is not configured. Keeping retrieval order.'
         );
         return documents.slice(0, originalK);
+    }
+
+    const jevMode = normalizeJevRerankMode(rankOptions.jevMode ?? host.rerankConfig?.jevMode);
+    if (jevMode === JEV_RERANK_MODES.NOUL) {
+        return _rerankDocumentsWithJevNoul(host, query, documents, originalK, rrfOptions, rankOptions);
     }
 
     if (!Array.isArray(documents) || documents.length <= 1) {

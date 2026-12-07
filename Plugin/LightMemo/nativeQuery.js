@@ -115,6 +115,7 @@ async function search(args) {
                 coreTags: request.coreTags, tagBoost: request.tagBoost,
                 coreBoostFactor: request.coreBoostFactor, useBM25: request.useBM25,
                 rerank: args.rerank, jev: args.jev,
+                jevMode: this.rerankConfig?.jevMode || 'choice',
                 databaseGeneration: response.diagnostics?.databaseGeneration,
                 artifactSig: response.river?.artifactSig
             })
@@ -173,7 +174,8 @@ async function laboratory(args = {}) {
     output += '- Rerank/Jev 使用两套召回候选的去重并集；两条 RiverMemo 各用自己的召回池，因此这是端到端对照，不是固定池排序消融。\n';
     output += '- TDB 按原件余弦排序；比较排序/读出，不代表全库精确召回率。\n';
     output += `- Rerank：${external.length ? '获得有效外部评分' : '关闭、未配置或失败；不冒充回退评分'}。\n`;
-    output += `- Jev：${jev.length ? '获得有效外部评分' : '关闭、未配置或失败；不冒充回退评分'}；共同池受 JevRerankMaxChoices 上限限制。\n`;
+    const jevMode = String(this.rerankConfig?.jevMode || 'choice').trim().toLowerCase() === 'noul' ? 'noul' : 'choice';
+    output += `- Jev：${jev.length ? `获得有效外部评分（模式：${jevMode}）` : '关闭、未配置或失败；不冒充回退评分'}；共同池受 JevRerankMaxChoices 上限限制。\n`;
     output += '- BM25：候选内子串词频证据，不是全库倒排召回。\n\n';
     output += '| Chunk | 摘要 | 原生 TDB ANN | Rerank | Jev | RiverMemo V3/4 · TDB候选 | 双曲 Chunk ANN | 双曲 RiverMemo V5 |\n|---:|---|---:|---:|---:|---:|---:|---:|\n';
     for (const [id, item] of rows) {

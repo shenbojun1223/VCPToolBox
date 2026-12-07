@@ -60,6 +60,31 @@
             "type": "integer",
             "description": "每篇候选发送给Jev的最大字符数",
             "default": 6000
+        },
+        "JevRerankMode": {
+            "type": "string",
+            "description": "Jev记忆精排原语模式：choice（单选互斥概率，默认）或 noul（独立相关性概率，支持分块并发并与::Truncate天然兼容）",
+            "default": "choice"
+        },
+        "JevRerankNoulChunkSize": {
+            "type": "integer",
+            "description": "Jev Noul 精排单批最多评估的候选记忆篇数（1~50）",
+            "default": 10
+        },
+        "JevRerankNoulMaxDocumentChars": {
+            "type": "integer",
+            "description": "Jev Noul 精排每篇候选发送的最大字符数（200~50000）",
+            "default": 2000
+        },
+        "JevRerankNoulConcurrency": {
+            "type": "integer",
+            "description": "Jev Noul 精排分批请求的最大并发数（1~10）",
+            "default": 3
+        },
+        "JevRerankNoulTimeoutMs": {
+            "type": "integer",
+            "description": "Jev Noul 精排单批请求超时毫秒数（1000~120000）",
+            "default": 15000
         }
     }
 }

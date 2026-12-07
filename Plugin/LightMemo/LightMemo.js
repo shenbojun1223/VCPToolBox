@@ -4,6 +4,12 @@ const path = require('path');
 const axios = require('axios');
 const { Jieba } = require('@node-rs/jieba');
 const { dict } = require('@node-rs/jieba/dict');
+const {
+    JEV_RERANK_MODES,
+    normalizeJevRerankMode,
+    readRerankNoulConfig,
+    scoreDocumentsWithJevNoul
+} = require('../../modules/jevMemoryReranker');
 
 class LightMemoPlugin {
     constructor() {
@@ -58,25 +64,38 @@ class LightMemoPlugin {
             this.getSingleEmbedding = dependencies.getSingleEmbedding;
         }
 
-        this.loadConfig(); // Load config after dependencies are set
+        this.loadConfig(config); // Load config after dependencies are set
         this.loadSemanticGroups();
         console.log('[LightMemo] Plugin initialized successfully as a hybrid service.');
     }
 
-    loadConfig() {
-        // config.env is already loaded by Plugin.js, we just need to read the values
-        const excluded = process.env.EXCLUDED_FOLDERS || "已整理,夜伽,MusicDiary";
-        this.excludedFolders = excluded.split(',').map(f => f.trim()).filter(Boolean);
+    loadConfig(pluginConfig = {}) {
+        // config.env is already loaded by Plugin.js; prefer explicit plugin config over process.env
+        const excluded = pluginConfig?.EXCLUDED_FOLDERS || process.env.EXCLUDED_FOLDERS || "已整理,夜伽,MusicDiary";
+        this.excludedFolders = String(excluded).split(',').map(f => f.trim()).filter(Boolean);
 
-        const configuredMaxDocuments = parseInt(process.env.RerankMaxDocumentsPerRequest, 10);
-        const configuredConcurrency = parseInt(process.env.RerankMaxConcurrentRequests, 10);
-        const configuredJevMaxChoices = parseInt(process.env.JevRerankMaxChoices, 10);
-        const configuredJevMaxDocumentChars = parseInt(process.env.JevRerankMaxDocumentChars, 10);
+        const configuredMaxDocuments = parseInt(
+            pluginConfig?.RerankMaxDocumentsPerRequest ?? process.env.RerankMaxDocumentsPerRequest,
+            10
+        );
+        const configuredConcurrency = parseInt(
+            pluginConfig?.RerankMaxConcurrentRequests ?? process.env.RerankMaxConcurrentRequests,
+            10
+        );
+        const configuredJevMaxChoices = parseInt(
+            pluginConfig?.JevRerankMaxChoices ?? process.env.JevRerankMaxChoices,
+            10
+        );
+        const configuredJevMaxDocumentChars = parseInt(
+            pluginConfig?.JevRerankMaxDocumentChars ?? process.env.JevRerankMaxDocumentChars,
+            10
+        );
+        const noulConfig = readRerankNoulConfig(pluginConfig, process.env);
         this.rerankConfig = {
-            url: process.env.RerankUrl || '',
-            apiKey: process.env.RerankApi || '',
-            model: process.env.RerankModel || '',
-            maxTokens: parseInt(process.env.RerankMaxTokensPerBatch) || 30000,
+            url: pluginConfig?.RerankUrl || process.env.RerankUrl || '',
+            apiKey: pluginConfig?.RerankApi || process.env.RerankApi || '',
+            model: pluginConfig?.RerankModel || process.env.RerankModel || '',
+            maxTokens: parseInt(pluginConfig?.RerankMaxTokensPerBatch ?? process.env.RerankMaxTokensPerBatch) || 30000,
             // 单次最多 25 个 documents，避免误入服务商按 Token 计费的大批量档。
             maxDocumentsPerRequest: Number.isFinite(configuredMaxDocuments)
                 ? Math.max(1, Math.min(25, configuredMaxDocuments))
@@ -85,7 +104,8 @@ class LightMemoPlugin {
             maxConcurrentRequests: Number.isFinite(configuredConcurrency)
                 ? Math.max(1, Math.min(10, configuredConcurrency))
                 : 3,
-            jevPrompt: process.env.JevRerankPrompt
+            ...noulConfig,
+            jevPrompt: pluginConfig?.JevRerankPrompt || process.env.JevRerankPrompt
                 || '请选择最值得用于回答当前查询的记忆。请综合考虑逻辑关联、记忆叙事连续性与信息解释力；优先选择能直接回答问题、补足关键背景或维持事件连续性的内容，压低表面词汇重合、重复、跑题或缺乏上下文价值的内容。',
             jevMaxChoices: Number.isFinite(configuredJevMaxChoices)
                 ? Math.max(2, Math.min(255, configuredJevMaxChoices))
@@ -94,6 +114,12 @@ class LightMemoPlugin {
                 ? Math.max(200, Math.min(50000, configuredJevMaxDocumentChars))
                 : 6000
         };
+        console.log(
+            `[LightMemo] Jev rerank config loaded ` +
+            `(mode=${this.rerankConfig.jevMode}, maxChoices=${this.rerankConfig.jevMaxChoices}, ` +
+            `noulChunkSize=${this.rerankConfig.jevNoulChunkSize}, ` +
+            `noulMaxChars=${this.rerankConfig.jevNoulMaxDocumentChars}).`
+        );
     }
 
     async processToolCall(args) {
@@ -500,17 +526,133 @@ class LightMemoPlugin {
 
         const RRF_K = 60;
         const alpha = rrfOptions.alpha ?? 0.5;
+        let rerankRank = 0;
         documents.forEach((doc, index) => {
-            doc.rerank_rank = index + 1;
+            const scored = doc.rerank_failed !== true;
             const retrievalRank = doc.retrieval_rank || documents.length;
-            doc.rrf_score = alpha * (1 / (RRF_K + doc.rerank_rank))
+            let rerankContribution = 0;
+            if (scored) {
+                rerankRank++;
+                doc.rerank_rank = rerankRank;
+                rerankContribution = alpha * (1 / (RRF_K + rerankRank));
+            } else {
+                delete doc.rerank_rank;
+            }
+            doc.rrf_score = rerankContribution
                 + (1 - alpha) * (1 / (RRF_K + retrievalRank));
+            doc._rrfStableIndex = index;
         });
-        documents.sort((left, right) => right.rrf_score - left.rrf_score);
+        documents.sort((left, right) =>
+            (Number(left.rerank_failed === true) - Number(right.rerank_failed === true))
+            || (right.rrf_score - left.rrf_score)
+            || ((right.rerank_score ?? -1) - (left.rerank_score ?? -1))
+            || (left._rrfStableIndex - right._rrfStableIndex)
+        );
+        documents.forEach(doc => {
+            delete doc._rrfStableIndex;
+        });
         const finalDocuments = documents.slice(0, originalK);
         console.log(
             `[LightMemo] ${label}+(RRF) completed: ` +
             `${documents.length} -> ${finalDocuments.length} (α=${alpha}).`
+        );
+        return finalDocuments;
+    }
+
+    async _jevRerankDocumentsWithNoul(query, documents, originalK, rrfOptions = null) {
+        if (!Array.isArray(documents) || documents.length === 0) {
+            return [];
+        }
+
+        const maxCandidates = Math.max(
+            1,
+            Math.min(255, Number(this.rerankConfig?.jevMaxChoices) || 255)
+        );
+        const refinementWindow = Math.max(1, Math.floor(Number(originalK) || 1) * 2);
+        const eligibleDocuments = documents.slice(
+            0,
+            Math.min(maxCandidates, refinementWindow)
+        );
+
+        const { scores, scoredCount, chunkCount, failedChunks, errors } = await scoreDocumentsWithJevNoul({
+            jevClient: this.jevClient,
+            task: 'lightmemo_memory_rerank',
+            query,
+            documents: eligibleDocuments,
+            prompt: this.rerankConfig?.jevPrompt,
+            config: {
+                chunkSize: this.rerankConfig?.jevNoulChunkSize,
+                maxDocumentChars: this.rerankConfig?.jevNoulMaxDocumentChars,
+                concurrency: this.rerankConfig?.jevNoulConcurrency,
+                timeoutMs: this.rerankConfig?.jevNoulTimeoutMs
+            },
+            buildMeta: document => ({
+                diary: document?.dbName,
+                path: document?.sourceFile
+            }),
+            logPrefix: '[LightMemo]'
+        });
+
+        if (scoredCount === 0) {
+            console.error(
+                '[LightMemo] Jev noul rerank failed across all chunks; keeping retrieval order:',
+                errors.join('; ') || 'no valid scores'
+            );
+            return documents.slice(0, originalK);
+        }
+
+        const reranked = eligibleDocuments
+            .map((document, index) => {
+                const prob = scores[index];
+                const scored = prob !== null;
+                const item = {
+                    ...document,
+                    jev_mode: JEV_RERANK_MODES.NOUL,
+                    rerank_failed: !scored,
+                    _jevScored: scored,
+                    _jevStableIndex: index
+                };
+                if (scored) {
+                    item.rerank_score = prob;
+                    item.jev_score = prob;
+                } else {
+                    delete item.rerank_score;
+                    delete item.jev_score;
+                    delete item.rerank_rank;
+                }
+                return item;
+            })
+            .sort((left, right) =>
+                (Number(right._jevScored) - Number(left._jevScored))
+                || ((right.jev_score ?? -1) - (left.jev_score ?? -1))
+                || (left._jevStableIndex - right._jevStableIndex)
+            );
+        reranked.forEach(document => {
+            delete document._jevScored;
+            delete document._jevStableIndex;
+        });
+
+        const finalDocuments = this._applyRrfFusion(
+            reranked,
+            originalK,
+            rrfOptions,
+            'Jev(noul)'
+        );
+        const firstScore = Number.isFinite(finalDocuments[0]?.jev_score)
+            ? finalDocuments[0].jev_score
+            : null;
+        let maxScore = null;
+        for (const item of finalDocuments) {
+            if (Number.isFinite(item.jev_score) && (maxScore === null || item.jev_score > maxScore)) {
+                maxScore = item.jev_score;
+            }
+        }
+        console.log(
+            `[LightMemo] Jev(noul) rerank completed: ${eligibleDocuments.length} -> ` +
+            `${finalDocuments.length} (scored=${scoredCount}/${eligibleDocuments.length}, ` +
+            `chunks=${chunkCount}, failedChunks=${failedChunks}, ` +
+            `first=${firstScore !== null ? firstScore.toFixed(4) : 'n/a'}, ` +
+            `max=${maxScore !== null ? maxScore.toFixed(4) : 'n/a'}).`
         );
         return finalDocuments;
     }
@@ -523,6 +665,10 @@ class LightMemoPlugin {
         ) {
             console.warn('[LightMemo] Jev requested but shared JevClient is not configured. Keeping retrieval order.');
             return documents.slice(0, originalK);
+        }
+        const jevMode = normalizeJevRerankMode(this.rerankConfig?.jevMode);
+        if (jevMode === JEV_RERANK_MODES.NOUL) {
+            return this._jevRerankDocumentsWithNoul(query, documents, originalK, rrfOptions);
         }
         if (!Array.isArray(documents) || documents.length <= 1) {
             return (documents || []).slice(0, originalK);

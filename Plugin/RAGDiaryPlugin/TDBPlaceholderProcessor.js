@@ -332,7 +332,7 @@ class TDBPlaceholderProcessor {
         // Truncate：分数阈值过滤
         if (truncateThreshold > 0) {
             const before = hits.length;
-            hits = hits.filter(r => (r.rerank_score ?? r.score ?? 0) >= truncateThreshold);
+            hits = hits.filter(r => r.rerank_failed !== true && (r.rerank_score ?? r.score ?? 0) >= truncateThreshold);
             if (before !== hits.length) {
                 console.log(`[TDBPlaceholder] Truncate applied: ${before} -> ${hits.length} (阈值 ${truncateThreshold})`);
             }

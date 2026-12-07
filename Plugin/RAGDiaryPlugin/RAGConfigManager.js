@@ -5,6 +5,7 @@ const path = require('path');
 const chokidar = require('chokidar');
 const crypto = require('crypto');
 const dotenv = require('dotenv');
+const { readRerankNoulConfig } = require('../../modules/jevMemoryReranker');
 
 function loadEnvironment(host) {
     // --- 加载插件独立的 .env 文件 ---
@@ -69,6 +70,7 @@ function loadEnvironment(host) {
         process.env.JevRerankMaxDocumentChars,
         10
     );
+    const noulConfig = readRerankNoulConfig({}, process.env);
     host.rerankConfig = {
         url: process.env.RerankUrl || '',
         apiKey: process.env.RerankApi || '',
@@ -78,6 +80,7 @@ function loadEnvironment(host) {
         maxDocumentsPerRequest: rerankMaxDocuments,
         maxConcurrentRequests: rerankMaxConcurrentRequests,
         useJev: jevAdvancedRerank,
+        ...noulConfig,
         jevPrompt: process.env.JevRerankPrompt
             || '请选择最值得用于回答当前查询的记忆。请从逻辑关联、记忆叙事连续性、信息解释力三个层面综合判断；优先保留能直接解释当前问题、补足关键背景或维持人物与事件连续性的内容，压低仅有表面词汇重合、重复、跑题或缺乏上下文价值的内容。',
         jevPrompts: Object.fromEntries([1, 2, 3, 4].map(number => [
@@ -95,7 +98,10 @@ function loadEnvironment(host) {
         const jevConfigured = host.jevClient?.isConfigured?.() === true;
         console.log(
             `[RAGDiaryPlugin] Jev advanced rerank is enabled ` +
-            `(configured=${jevConfigured}, maxChoices=${host.rerankConfig.jevMaxChoices}).`
+            `(configured=${jevConfigured}, mode=${host.rerankConfig.jevMode}, ` +
+            `maxChoices=${host.rerankConfig.jevMaxChoices}, ` +
+            `noulChunkSize=${host.rerankConfig.jevNoulChunkSize}, ` +
+            `noulMaxChars=${host.rerankConfig.jevNoulMaxDocumentChars}).`
         );
     } else if (
         host.rerankConfig.url
