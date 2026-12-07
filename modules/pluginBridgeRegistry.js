@@ -6,6 +6,65 @@ const DISTRIBUTED_ROUTING_KEYS = Object.freeze([
     'targetServer', 'target_server', 'targetClient', 'target_client'
 ]);
 
+const SENSITIVE_LOG_KEY_PREFIXES = new Set([
+    'vcp', 'api', 'auth', 'access', 'secret', 'private', 'signing',
+    'master', 'client', 'server', 'encryption', 'bearer'
+]);
+
+function isSensitiveLogKey(key) {
+    const normalized = String(key || '')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+        .toLowerCase();
+    const parts = normalized.split(/[^a-z0-9]+/).filter(Boolean);
+    if (parts.length === 0) return false;
+    const compact = parts.join('');
+    if (
+        parts.includes('password')
+        || parts.includes('passwd')
+        || parts.includes('passphrase')
+        || parts.includes('secret')
+        || parts.includes('credential')
+        || parts.includes('credentials')
+        || parts.includes('authorization')
+        || parts.includes('cookie')
+    ) {
+        return true;
+    }
+    if (parts[parts.length - 1] === 'token') return true;
+    if (compact === 'key' || compact === 'authcode' || compact === 'decryptedauthcode') return true;
+    if (parts[parts.length - 1] === 'key' && parts.some(part => SENSITIVE_LOG_KEY_PREFIXES.has(part))) {
+        return true;
+    }
+    if (parts.includes('auth') && (parts.includes('code') || parts.includes('header'))) {
+        return true;
+    }
+    return false;
+}
+
+function redactLogValue(value, depth = 0, seen = new WeakSet()) {
+    if (value === null || value === undefined || typeof value !== 'object') {
+        return value;
+    }
+    if (seen.has(value)) return '[Circular]';
+    if (depth >= 4) return '[Truncated]';
+    seen.add(value);
+
+    if (Array.isArray(value)) {
+        return value.map(item => redactLogValue(item, depth + 1, seen));
+    }
+
+    const sanitized = {};
+    for (const [k, v] of Object.entries(value)) {
+        if (isSensitiveLogKey(k) && v !== undefined && v !== null && String(v) !== '') {
+            sanitized[k] = '[REDACTED]';
+        } else {
+            sanitized[k] = redactLogValue(v, depth + 1, seen);
+        }
+    }
+    return sanitized;
+}
+
 class PluginDependencyBridgeRegistry {
     constructor() {
         this.bridges = [];
@@ -372,12 +431,16 @@ function createDefaultExecutionBridgeRegistry() {
             plugin.communication?.protocol === 'stdio'
         ),
         execute: async (plugin, toolArgs, context) => {
-            const executionParam = Object.keys(toolArgs).length > 0
+            const hasArgs = toolArgs && typeof toolArgs === 'object' && Object.keys(toolArgs).length > 0;
+            const executionParam = hasArgs
                 ? JSON.stringify(toolArgs)
                 : null;
-            const logParam = executionParam && executionParam.length > 100
-                ? `${executionParam.substring(0, 100)}...`
-                : executionParam;
+            const redactedParam = hasArgs
+                ? JSON.stringify(redactLogValue(toolArgs))
+                : null;
+            const logParam = redactedParam && redactedParam.length > 100
+                ? `${redactedParam.substring(0, 100)}...`
+                : redactedParam;
             context.debugLog(
                 `Calling local executePlugin for: ${context.toolName} with prepared param:`,
                 logParam
