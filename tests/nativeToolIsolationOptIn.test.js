@@ -104,6 +104,7 @@ function loadRetry(fetch) {
         ...require('../modules/upstreamErrors.js'),
         mockFetch: fetch,
         isolateNativeToolRequestOptions: options => isolateNativeToolRequestOptions(options, 'hydrogen'),
+        normalizeChatOptions: require('../modules/geminiContextImages.js').normalizeChatOptions,
         AbortController, setTimeout, clearTimeout, console, getFetchAgent: () => undefined
     });
 }
