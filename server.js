@@ -883,6 +883,9 @@ const adminAuth = (req, res, next) => {
         if (clientIp) {
             loginAttempts.delete(clientIp); // 成功后清除尝试记录
         }
+        if (req.path.startsWith('/admin_api')) {
+            res.locals.vcpAdminName = credentials.name;
+        }
         return next();
     }
 
@@ -907,6 +910,31 @@ app.use('/AdminPanel', (req, res) => {
 
 // Image server logic is now handled by the ImageServer plugin.
 
+
+{
+    const { createHash } = require('node:crypto');
+    const { loadMemoryThreadConfig } = require('./modules/memoryThreadConfig');
+    const { policy, concurrency, archiveDir, cacheNamespace } = loadMemoryThreadConfig(__dirname);
+    const service = require('./modules/memoryThreadBackend').createMemoryThreadBackend({
+        kbm: knowledgeBaseManager,
+        getRagPlugin: () => pluginManager.messagePreprocessors.get('RAGDiaryPlugin'),
+        getJevClient: () => require('./modules/jevClient'),
+        policy,
+        concurrency
+    });
+    require('./modules/lightMemoInvestigation').bindInvestigation(service);
+    require('./routes/memoryThreads').mountMemoryThreads(app, {
+        base: '/admin_api/memory/threads',
+        service,
+        listDiaries: () => knowledgeBaseManager.listDistinctDiaries(),
+        authorize: (_req, res) => {
+            const name = res.locals.vcpAdminName;
+            return name ? { owner: `admin:${createHash('sha256').update(name).digest('hex')}` } : null;
+        },
+        archive: require('./modules/memoryThreadArchive').createMemoryThreadArchive(archiveDir),
+        cacheNamespace
+    });
+}
 
 // The scoped read credential terminates at this route; leave the global API guard unchanged.
 require('./routes/memorySearch').mountMemorySearch(app, {
