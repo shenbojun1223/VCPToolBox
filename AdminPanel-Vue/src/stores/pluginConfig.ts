@@ -23,6 +23,7 @@ export interface ConfigEntry {
   isCommentOrEmpty: boolean
   isMultilineQuoted: boolean
   type: 'string' | 'boolean' | 'integer'
+  group?: string
   originalValue?: string
   inlineComment?: string
   parseError?: string
@@ -67,11 +68,19 @@ export const usePluginConfigStore = defineStore('plugin-config', () => {
 
     schemaEntries.value = Object.keys(schema).map((key) => {
       const existing = configEntries.value.find((entry) => !entry.isCommentOrEmpty && entry.key === key)
-      const expectedType = normalizeSchemaType(schema[key])
+      const schemaDef = schema[key] as unknown
+      const declaredType = schemaDef && typeof schemaDef === 'object' && typeof (schemaDef as { type?: unknown }).type === 'string'
+        ? (schemaDef as { type: string }).type
+        : (typeof schemaDef === 'string' ? schemaDef : '')
+      const expectedType = normalizeSchemaType(declaredType)
+      const group = schemaDef && typeof schemaDef === 'object' && typeof (schemaDef as { group?: unknown }).group === 'string'
+        ? (schemaDef as { group: string }).group.trim()
+        : ''
 
       if (existing) {
         const rawValue = existing.originalValue ?? String(existing.value ?? '')
         existing.type = expectedType
+        existing.group = group
         existing.value = castEnvValue(rawValue, expectedType)
         // Share the source entry so validation, editing and saving see one value.
         return existing
@@ -85,10 +94,29 @@ export const usePluginConfigStore = defineStore('plugin-config', () => {
         value: castEnvValue(rawValue, expectedType),
         isCommentOrEmpty: false,
         isMultilineQuoted: rawValue.includes('\n'),
-        type: expectedType
+        type: expectedType,
+        group
       } as ConfigEntry
     })
   }
+
+  const DEFAULT_SCHEMA_GROUP = 'Schema 定义的配置'
+
+  const schemaGroups = computed(() => {
+    const groups: { name: string; entries: ConfigEntry[] }[] = []
+    const index = new Map<string, { name: string; entries: ConfigEntry[] }>()
+    for (const entry of schemaEntries.value) {
+      const name = entry.group || DEFAULT_SCHEMA_GROUP
+      let bucket = index.get(name)
+      if (!bucket) {
+        bucket = { name, entries: [] }
+        index.set(name, bucket)
+        groups.push(bucket)
+      }
+      bucket.entries.push(entry)
+    }
+    return groups
+  })
 
   const customEntries = computed(() => configEntries.value.filter((entry) => {
     if (entry.isCommentOrEmpty) return true
@@ -362,6 +390,31 @@ export const usePluginConfigStore = defineStore('plugin-config', () => {
     }
   }
 
+  function shouldPersistUnsetSchemaEntry(entry: ConfigEntry): boolean {
+    if (!entry.key) {
+      return false
+    }
+    if (hasDefault(entry.key)) {
+      return true
+    }
+    if (entry.type === 'boolean') {
+      // 未在 config.env 定义且无 manifest.defaults 的布尔项默认渲染为 false；
+      // 仅用户显式启用（true）时落盘，避免保存其它字段时误写入 DebugMode=false / USE_PUBLIC_URL=false 覆盖全局配置。
+      return entry.value === true
+    }
+    if (entry.type === 'integer') {
+      const normalized = String(entry.value ?? '').trim()
+      if (!normalized) {
+        return false
+      }
+      const parsed = Number.parseInt(normalized, 10)
+      return !Number.isNaN(parsed) && parsed !== 0
+    }
+    // 未在 config.env 定义且无 manifest.defaults 的可选字符串项留空时不写入 KEY=''，
+    // 保持界面提示的「未设置，将继承全局或为空」语义。
+    return String(entry.value ?? '').trim() !== ''
+  }
+
   async function savePluginConfig(pluginName: string) {
     let configString: string
 
@@ -417,7 +470,7 @@ export const usePluginConfigStore = defineStore('plugin-config', () => {
 
       remainingKeys.forEach((key) => {
         const entry = allEntriesMap.get(key)
-        if (!entry) {
+        if (!entry || !shouldPersistUnsetSchemaEntry(entry)) {
           return
         }
 
@@ -463,6 +516,7 @@ export const usePluginConfigStore = defineStore('plugin-config', () => {
     hasEnvContent,
     hasConfigSchema,
     schemaEntries,
+    schemaGroups,
     customEntries,
     hasSchemaFields,
     hasCommentEntries,

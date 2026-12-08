@@ -515,4 +515,34 @@ describe('plugin config store', () => {
     expect(entry.value).toBe('two')
   })
 
+  it('omits unset optional schema keys without defaults when saving so global env values are inherited', async () => {
+    const store = usePluginConfigStore()
+    mockGetPlugins.mockResolvedValue([
+      {
+        manifest: {
+          name: 'GPTImageGen',
+          configSchema: {
+            OPENAI_API_KEY: 'string',
+            USE_PUBLIC_URL: 'string',
+            HTTP_PROXY: 'string',
+            DebugMode: 'boolean',
+          },
+        },
+        enabled: true,
+        configEnvContent: 'OPENAI_API_KEY=sk-test',
+      },
+    ])
+    mockSavePluginConfig.mockResolvedValueOnce(undefined)
+
+    await store.loadPluginConfig('GPTImageGen')
+    await store.savePluginConfig('GPTImageGen')
+
+    expect(mockSavePluginConfig).toHaveBeenCalledTimes(1)
+    const saveCall = mockSavePluginConfig.mock.calls[0] as unknown as [string, string, unknown]
+    expect(saveCall[1]).toContain('OPENAI_API_KEY=sk-test')
+    expect(saveCall[1]).not.toContain('USE_PUBLIC_URL=')
+    expect(saveCall[1]).not.toContain('HTTP_PROXY=')
+    expect(saveCall[1]).not.toContain('DebugMode=')
+  })
+
 })
