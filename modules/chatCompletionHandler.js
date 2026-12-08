@@ -10,6 +10,8 @@ const { projectToolBatchForUpstream } = require('./toolResultBatch.js');
 const { withNativeToolDebug } = require('./nativeToolDebug.js');
 
 const { createHandoffGate } = require('./vcpLoop/handoffGate.js');
+const { createLoopCompaction, consumeLoopCompactionPrompt, gateBusyAt } = require('./vcpLoop/breakpointCompaction.js');
+const { normalizeChatOptions } = require('./geminiContextImages.js');
 const fs = require('fs').promises;
 const path = require('path');
 const http = require('http');
@@ -508,7 +510,7 @@ function createTimelineTrace(req, res) {
 async function fetchWithRetry(
   url,
   options,
-  { retries = 3, delay = 1000, debugMode = false, onRetry = null, onRequestSent = null, onResponseHeaders = null, connectionTimeout = 900000, modelFallbackCandidates = null, phase = 'initial', onModelDispatched = null, attemptBudget = null, redirect = null, timelineTrace = null } = {},
+  { retries = 3, delay = 1000, debugMode = false, onRetry = null, onRequestSent = null, onResponseHeaders = null, connectionTimeout = 900000, modelFallbackCandidates = null, phase = 'initial', onModelDispatched = null, attemptBudget = null, redirect = null, timelineTrace = null, noteLoopDispatch = null } = {},
 ) {
   const { default: fetch } = await import('node-fetch');
   const maxAttempts = Math.max(
@@ -535,15 +537,21 @@ async function fetchWithRetry(
     let response;
     let attemptModel = null;
     let traceAttempt;
+    // Prepare outbound options outside the network-error catch so local image
+    // normalization errors are never misclassified or retried as transport failures.
+    let attemptOptions = escapeAgyNulRequestOptions(isolateNativeToolRequestOptions(
+      applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode)
+    ), debugMode);
+    attemptModel = readDispatchedModel(attemptOptions);
+    attemptOptions = await normalizeChatOptions(attemptOptions, attemptModel);
+    throwIfAborted(externalSignal);
     // Only the actual fetch is in the network-error catch. HTTP failures and
     // observational callbacks must never be reclassified as network failures.
     try {
-      const attemptOptions = escapeAgyNulRequestOptions(isolateNativeToolRequestOptions(
-        applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode)
-      ), debugMode);
-      attemptModel = readDispatchedModel(attemptOptions);
       traceAttempt = timelineTrace?.nextAttempt();
       timelineTrace?.emit('upstream_fetch_started', { attempt: traceAttempt });
+      // 断点压缩：存档要复用实际发出的模型和请求体（见 vcpLoop/breakpointCompaction.js）。
+      noteLoopDispatch?.(attemptModel, attemptOptions.body);
       try { onRequestSent?.(); } catch (_) { /* observational */ }
       // Only the opt-in single-attempt wrapper pins redirect to "error".
       response = await fetch(url, { ...attemptOptions, agent: getFetchAgent, signal: attemptController.signal, ...(redirect ? { redirect } : {}) });
@@ -839,7 +847,17 @@ class ChatCompletionHandler {
     const controlGate = prepareRequestControlGate(req, res, originalBody, observedFetchWithRetry);
     if (controlGate.handled) return;
     const { vcpToolForbiddenReceipt, requestFetchWithRetry } = controlGate;
-    const requestFetchWithUsage = withStreamUsage(requestFetchWithRetry);
+    const sendRequestWithUsage = withStreamUsage(requestFetchWithRetry);
+    // 发送层改写了请求体（如加上 stream_options 或 Gemini 图片归一化）时才把序列化结果交给断点压缩。
+    const requestFetchWithUsage = (url, options, retryOptions) => {
+      const noteLoopDispatch = retryOptions?.noteLoopDispatch;
+      if (!noteLoopDispatch) return sendRequestWithUsage(url, options, retryOptions);
+      return sendRequestWithUsage(url, options, {
+        ...retryOptions,
+        noteLoopDispatch: (attemptModel, sentBody) =>
+          noteLoopDispatch(attemptModel, sentBody === options.body ? undefined : sentBody),
+      });
+    };
 
     const vcpchatExtensions = originalBody && typeof originalBody === 'object'
       ? originalBody.vcpchatExtensions
@@ -867,6 +885,13 @@ class ChatCompletionHandler {
     if (responseCacheKey && this.responseReplayCache.replay(responseCacheKey, req, res)) {
       return;
     }
+
+    // 先消费原始顶层系统提示词的压缩指令，再记录客户端历史；展开出的内容不能改变压缩配置。
+    const loopCompactionPrompt = consumeLoopCompactionPrompt(originalBody.messages);
+    const loopCompaction = createLoopCompaction({
+      model: originalBody.model, requestId: id, chat: vcpchatExtensions?.loopCompaction, prompt: loopCompactionPrompt,
+    });
+    loopCompaction?.noteRequestIn(originalBody.messages);
 
     const abortController = new AbortController();
     const handoffGate = createHandoffGate(abortController.signal);
@@ -1396,6 +1421,8 @@ class ChatCompletionHandler {
 
       // ToolLoop 从这份上下文起步；显示名仅在模型出站投影中剥离。
       originalBody.messages = processedMessages;
+      // 断点压缩：上一句压缩过、历史对得上时，换成上次实际发出的那份（含存档），再接上这一句。
+      loopCompaction?.carryInto(originalBody.messages);
 
       let oneRingResponseMeta = null;
       try {
@@ -1427,6 +1454,15 @@ class ChatCompletionHandler {
       });
       const ownsNativeVcpTools = nativeToolBody !== originalBody;
       originalBody = nativeToolBody;
+      if (loopCompaction) {
+        const preCompactBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
+        if (await loopCompaction.atRequestStart({
+          body: preCompactBody, messages: originalBody.messages,
+          upstream: { apiUrl, apiKey, signal: abortController.signal },
+        })) {
+          throwIfRequestAborted();
+        }
+      }
       const finalUpstreamBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
 
       let budgetTokenCount;
@@ -1484,6 +1520,10 @@ class ChatCompletionHandler {
           signal: abortController.signal,
         },
         {
+          noteLoopDispatch: loopCompaction?.noteSent({
+            round: 1, sentCount: finalUpstreamBody.messages?.length ?? 0, loopCount: originalBody.messages?.length ?? 0,
+            body: finalUpstreamBody,
+          }),
           retries: apiRetries,
           delay: apiRetryDelay,
           debugMode: DEBUG_MODE,
@@ -1556,9 +1596,12 @@ class ChatCompletionHandler {
         if (reqEntry) reqEntry.lastActivityAt = now;
       };
 
+      // 存档复用主循环的上游地址、凭据和停止信号。
+      loopCompaction?.bindUpstream({ apiUrl, apiKey, signal: abortController.signal });
       const context = {
         ...this.config,
         handoffGate,
+        loopCompaction,
         touchRequestActivity,
         toolExecutor: this.toolExecutor,
         ownsNativeVcpTools,
@@ -1647,6 +1690,9 @@ class ChatCompletionHandler {
       console.error('[ChatCompletionHandler] Request failed:', safeErrorFields(failure));
       sendFailure(res, failure, isOriginalRequestStreaming, abortController.signal);
     } finally {
+      // 断点压缩：回复结束（正常、失败、中止都到这里），记日志；交接闸门忙时这一句不算它的。
+      loopCompaction?.atBreakpoint({ kind: 'reply_end', gateBusy: gateBusyAt({ handoffGate }) });
+      loopCompaction?.noteReplyEnd();
       if (!interactionOutcomeAccepted) interactionCompletion?.fail();
       cleanupClientDisconnectListeners();
       handoffGate.dispose();

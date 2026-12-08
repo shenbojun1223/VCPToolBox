@@ -35,7 +35,10 @@ function load(relative, mocks = {}, globals = {}) {
         'modules/nativeToolDebug.js',
         'modules/vcpLoop/fieldBoundaryDispatch.js',
         'modules/streamUsageOption.js',
-        'modules/nativeToolLoop.js'
+        'modules/nativeToolLoop.js',
+        'modules/geminiContextImages.js',
+        'modules/vcpLoop/breakpointCompaction.js',
+        'modules/vcpLoop/protocolCorrection.js'
       ]);
       if (id.startsWith('./') || id.startsWith('../')) {
         const resolved = path.resolve(path.dirname(filename), id);

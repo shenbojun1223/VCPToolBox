@@ -11,6 +11,8 @@ const finalContextStore = require('../finalContextStore.js');
 const roleDivider = require('../roleDivider.js');
 const { formatToolResultBatch, projectToolBatchForUpstream, buildToolPayloadMessage } = require('../toolResultBatch.js');
 const { NATIVE_CALL_ID, entriesOf, admitNativeCalls, rejectionNotice, buildBoundedNativeReceipts } = require('../nativeToolLoop');
+const protocolCorrection = require('../vcpLoop/protocolCorrection');
+const { gateBusyAt } = require('../vcpLoop/breakpointCompaction');
 
 const {
   buildClientVisibleContent,
@@ -290,16 +292,23 @@ class NonStreamHandler {
       return translatedContent;
     };
 
-    const fetchNonStreamCompletion = (body, label) => fetchWithRetry(
-      `${apiUrl}/v1/chat/completions`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}`, ...openCodeGoSessionHeader },
-        body: JSON.stringify(projectToolBatchForUpstream(body, { ownsNativeVcpTools: this.context.ownsNativeVcpTools === true })),
-        signal: abortController.signal,
-      },
-      { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates, timelineTrace, phase: label === 'initial' ? 'initial' : 'tool_continuation' }
-    );
+    // round：工具循环的轮次，给断点压缩记下这一轮实际发出的请求（存档用同一份请求体，命中缓存）。
+    const fetchNonStreamCompletion = (body, label, round = null) => {
+      const projected = projectToolBatchForUpstream(body, { ownsNativeVcpTools: this.context.ownsNativeVcpTools === true });
+      const noteLoopDispatch = round ? this.context.loopCompaction?.noteSent({
+        round, sentCount: projected.messages?.length ?? 0, loopCount: body.messages?.length ?? 0, body: projected,
+      }) : null;
+      return fetchWithRetry(
+        `${apiUrl}/v1/chat/completions`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}`, ...openCodeGoSessionHeader },
+          body: JSON.stringify(projected),
+          signal: abortController.signal,
+        },
+        { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates, timelineTrace, phase: label === 'initial' ? 'initial' : 'tool_continuation', noteLoopDispatch }
+      );
+    };
 
     const firstReadResult = await readNonStreamResponseWithSemanticRetry({
       initialResponse: firstAiAPIResponse,
@@ -318,6 +327,7 @@ class NonStreamHandler {
         const usage = JSON.parse(responseText)?.usage;
         if (isInitial) finalContextStore.recordUpstreamUsage(originalBody.requestId || originalBody.messageId, usage);
         budgetGuard?.noteUsage(usage, isInitial ? firstAiAPIResponse?.vcpAttemptModel : undefined);
+        this.context.loopCompaction?.noteUsage(usage);
       } catch (_) { /* 非 JSON 响应没有 usage，面板保留本地估算 */ }
     };
     noteUpstreamUsage(aiResponseText, true);
@@ -405,6 +415,8 @@ class NonStreamHandler {
       ? parsedMaxRecursion
       : 20;
     const rollKeeper = createRollKeeper({ maxRecursion, tokenBudget: readSoftTokenBudgetEnv() });
+    const maxCorrectionRetries = protocolCorrection.getMaxCorrectionRetries(this.context.maxProtocolCorrectionRetries);
+    let correctionRetries = 0;
     // 硬暂停（repeat_halt）时保存停止信息，交由循环后的 stuck 分支统一收口。
     let stuckHalt = null;
     let conversationHistoryForClient = [];
@@ -416,6 +428,17 @@ class NonStreamHandler {
     let currentParsedResponse = initParsedResponse;
     let nativeTerminalResponse = null;
     let currentMessagesForNonStreamLoop = originalBody.messages ? JSON.parse(JSON.stringify(originalBody.messages)) : [];
+    // 断点压缩（modules/vcpLoop/breakpointCompaction.js）：工具结果之后、派发下一轮之前是一个断点。
+    const loopBreakpoint = async () => {
+      const loopCompaction = this.context.loopCompaction;
+      if (!loopCompaction) return;
+      loopCompaction.atBreakpoint({ kind: 'tool', gateBusy: gateBusyAt(this.context), messages: currentMessagesForNonStreamLoop });
+      await loopCompaction.spliceAt(currentMessagesForNonStreamLoop);
+    };
+    const noteToolBatch = content => {
+      if (content) this.context.loopCompaction?.noteBatch(content);
+      return content;
+    };
 
     do {
       // 检查中止信号并刷新非流式多轮工具循环活性时间戳
@@ -441,6 +464,7 @@ class NonStreamHandler {
 
       toolParseSkippedThisRequest = vcpToolUseForbidden === true;
       const nativeMessage = currentParsedResponse.message;
+      const nativeChoice = currentParsedResponse.choice;
       let nativeCalls = null;
       let ownedCalls = null;
       if (validUpstreamTurns && !protocolHalt && hasNativeToolCallPayload(nativeMessage)) {
@@ -452,12 +476,70 @@ class NonStreamHandler {
           completed = true;
           break;
         }
-        const batch = admitNativeCalls(entriesOf(nativeMessage), name => !!pluginManager?.getPlugin?.(name));
+        const rawEntries = entriesOf(nativeMessage);
+        const batch = admitNativeCalls(rawEntries, name => !!pluginManager?.getPlugin?.(name));
         const notice = rejectionNotice(batch, originalBody);
-        if (notice) conversationHistoryForClient.push(notice);
+        const canRetryRejectedNative = Boolean(
+          !vcpToolUseForbidden &&
+          !batch.calls.length &&
+          batch.rejected.length > 0 &&
+          typeof fetchWithRetry === 'function' &&
+          correctionRetries < maxCorrectionRetries &&
+          !ToolCallParser.endsWithCompleteToolRequest?.(currentExecutionText)
+        );
+        if (notice && !canRetryRejectedNative) conversationHistoryForClient.push(notice);
         if (!vcpToolUseForbidden && batch.calls.length) {
           nativeCalls = batch.calls;
           ownedCalls = batch.normalized;
+        } else if (canRetryRejectedNative) {
+          correctionRetries += 1;
+          const diagnostics = protocolCorrection.diagnoseNativeBatch(rawEntries, batch, pluginManager);
+          const assistantBody = (currentAIContentForLoop && currentAIContentForLoop.trim())
+            ? currentAIContentForLoop
+            : '（上一轮发起了格式无效的原生工具调用）';
+          currentMessagesForNonStreamLoop.push({ role: 'assistant', content: assistantBody });
+          currentMessagesForNonStreamLoop.push({
+            role: 'user',
+            content: protocolCorrection.buildNativeCorrectionPrompt(diagnostics)
+          });
+          console.warn(`[VCP NonStream Protocol Correction] requestId=${originalBody?.requestId || originalBody?.messageId || 'unknown'} 原生 FC 整批被拒，正在内存纠偏重试（第 ${correctionRetries}/${maxCorrectionRetries} 次）`);
+          const retryBudgetNotice = checkLoopBudget(currentMessagesForNonStreamLoop);
+          if (retryBudgetNotice) {
+            conversationHistoryForClient.push(retryBudgetNotice);
+            break;
+          }
+          const retryBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
+          const retryReadResult = await readNonStreamResponseWithSemanticRetry({
+            fetchResponse: () => fetchNonStreamCompletion(retryBody, `native_correction_${correctionRetries}`),
+            retries: isClaudeBridgeModel(retryBody.model) ? 1 : apiRetries,
+            delay: apiRetryDelay,
+            debugMode: DEBUG_MODE,
+            signal: abortController.signal,
+            label: `native_correction_${correctionRetries}`,
+            timelineTrace
+          });
+          if (!retryReadResult.response.ok) break;
+          validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(retryReadResult);
+          const retryText = retryReadResult.text;
+          noteUpstreamUsage(retryText);
+          const retryParsedResponse = extractedResponse(retryText);
+          currentParsedResponse = retryParsedResponse;
+          const retryMessage = retryParsedResponse.message;
+          const clientLinePrefix = conversationHistoryForClient.some(s => s && s.length > 0) ? '\n' : '';
+          if (retryMessage) {
+            currentAIContentForLoop = extractVisibleContent(retryMessage);
+            currentAIContentForClient = clientLinePrefix + extractClientContent(retryMessage, '', retryParsedResponse.choice);
+          } else {
+            currentAIContentForLoop = extractVisibleContent(null, retryText);
+            currentAIContentForClient = clientLinePrefix + currentAIContentForLoop;
+          }
+          if (!protocolHalt && currentAIContentForLoop && currentAIContentForLoop.trim()) {
+            oneRingAssistantTurnParts.push(currentAIContentForLoop);
+          }
+          if (writeChatLog) {
+            chatLogs.push({ request: currentMessagesForNonStreamLoop, response: retryMessage || retryText });
+          }
+          continue;
         } else if (vcpToolUseForbidden || !ToolCallParser.endsWithCompleteToolRequest?.(currentExecutionText)) {
           completed = false;
           break;
@@ -470,7 +552,28 @@ class NonStreamHandler {
         completed = false;
         break;
       }
-      const toolCalls = skipTools ? [] : (ownedCalls ?? boundary?.calls ?? ToolCallParser.parse(currentExecutionText));
+      let textProtocolErrors = [];
+      let toolCalls;
+      if (skipTools) {
+        toolCalls = [];
+        if (!vcpToolUseForbidden && !protocolHalt && !ownedCalls) {
+          textProtocolErrors = protocolCorrection.inspectTextToolCalls(currentExecutionText, {
+            ToolCallParser,
+            pluginManager
+          }).protocolErrors;
+        }
+      } else if (ownedCalls) {
+        toolCalls = ownedCalls;
+      } else if (boundary?.kind === 'repaired') {
+        toolCalls = boundary.calls;
+      } else {
+        const textInspection = protocolCorrection.inspectTextToolCalls(currentExecutionText, {
+          ToolCallParser,
+          pluginManager
+        });
+        toolCalls = textInspection.validCalls;
+        textProtocolErrors = textInspection.protocolErrors;
+      }
       const makeAssistantMessage = () => {
         if (!ownedCalls) return { role: 'assistant', content: currentAIContentForLoop };
         const { content, reasoning_content, reasoning_details } = nativeMessage;
@@ -482,6 +585,66 @@ class NonStreamHandler {
           ...(reasoning_details != null ? { reasoning_details } : {})
         };
       };
+
+      if (toolCalls.length === 0 && textProtocolErrors.length > 0) {
+        const isLengthTruncated = nativeChoice?.finish_reason === 'length' || nativeChoice?.native_finish_reason === 'length';
+        const canRetryText =
+          validUpstreamTurns &&
+          !isLengthTruncated &&
+          typeof fetchWithRetry === 'function' &&
+          correctionRetries < maxCorrectionRetries &&
+          !abortController?.signal.aborted &&
+          !res.destroyed &&
+          !res.writableEnded;
+        if (canRetryText) {
+          correctionRetries += 1;
+          currentMessagesForNonStreamLoop.push(makeAssistantMessage());
+          currentMessagesForNonStreamLoop.push({
+            role: 'user',
+            content: protocolCorrection.buildTextCorrectionPrompt(textProtocolErrors)
+          });
+          console.warn(`[VCP NonStream Protocol Correction] requestId=${originalBody?.requestId || originalBody?.messageId || 'unknown'} 文本工具协议校验失败 (${textProtocolErrors.map(e => e.errorCode).join(', ')})，正在内存纠偏重试（第 ${correctionRetries}/${maxCorrectionRetries} 次）`);
+          const retryBudgetNotice = checkLoopBudget(currentMessagesForNonStreamLoop);
+          if (retryBudgetNotice) {
+            conversationHistoryForClient.push(retryBudgetNotice);
+            break;
+          }
+          const retryBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
+          const retryReadResult = await readNonStreamResponseWithSemanticRetry({
+            fetchResponse: () => fetchNonStreamCompletion(retryBody, `text_correction_${correctionRetries}`),
+            retries: isClaudeBridgeModel(retryBody.model) ? 1 : apiRetries,
+            delay: apiRetryDelay,
+            debugMode: DEBUG_MODE,
+            signal: abortController.signal,
+            label: `text_correction_${correctionRetries}`,
+            timelineTrace
+          });
+          if (!retryReadResult.response.ok) break;
+          validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(retryReadResult);
+          const retryText = retryReadResult.text;
+          noteUpstreamUsage(retryText);
+          const retryParsedResponse = extractedResponse(retryText);
+          currentParsedResponse = retryParsedResponse;
+          const retryMessage = retryParsedResponse.message;
+          const clientLinePrefix = conversationHistoryForClient.some(s => s && s.length > 0) ? '\n' : '';
+          if (retryMessage) {
+            currentAIContentForLoop = extractVisibleContent(retryMessage);
+            currentAIContentForClient = clientLinePrefix + extractClientContent(retryMessage, '', retryParsedResponse.choice);
+          } else {
+            currentAIContentForLoop = extractVisibleContent(null, retryText);
+            currentAIContentForClient = clientLinePrefix + currentAIContentForLoop;
+          }
+          if (!protocolHalt && currentAIContentForLoop && currentAIContentForLoop.trim()) {
+            oneRingAssistantTurnParts.push(currentAIContentForLoop);
+          }
+          if (writeChatLog) {
+            chatLogs.push({ request: currentMessagesForNonStreamLoop, response: retryMessage || retryText });
+          }
+          continue;
+        }
+        const errSummary = textProtocolErrors.map(e => `${e.errorCode}: ${e.message}`).join('；');
+        conversationHistoryForClient.push(`\n[VCP 工具协议校验未通过，本轮工具未执行：${errSummary}]\n`);
+      }
 
       if (toolCalls.length > 0) {
         const expandedCalls = await (toolExecutor.expandCalls?.(toolCalls) ?? toolCalls);
@@ -522,20 +685,24 @@ class NonStreamHandler {
         }));
         const archeryGroups = archeryReceiptGroups.filter(Boolean);
         const archeryErrorContents = archeryGroups.flatMap(group => group.parts);
+        const textProtocolErrorGroups = !ownedCalls
+          ? textProtocolErrors.map(err => protocolCorrection.createTextProtocolErrorResult(err))
+          : [];
 
-        // 处理纯 Archery 的错误或用户审核留言。
-        if (normalCalls.length === 0 && archeryErrorContents.length > 0) {
+        // 处理纯 Archery 的错误、用户审核留言或同轮混杂的文本协议错误。
+        if (normalCalls.length === 0 && (archeryErrorContents.length > 0 || textProtocolErrorGroups.length > 0)) {
           currentMessagesForNonStreamLoop.push(makeAssistantMessage());
           // Keep the response at its original position for upstream signature replay.
           if (!ownedCalls && rollInjection && rollInjection.kind && rollInjection.content) {
             currentMessagesForNonStreamLoop.push({ role: 'system', content: rollInjection.content });
           }
 
+          const combinedArcheryGroups = [...archeryGroups, ...textProtocolErrorGroups];
           if (ownedCalls) {
             currentMessagesForNonStreamLoop.push(...buildBoundedNativeReceipts(nativeCalls, archeryGroups, archeryCalls));
             if (rollInjection?.kind && rollInjection.content) currentMessagesForNonStreamLoop.push({ role: 'system', content: rollInjection.content });
           } else {
-            const { content: errorPayload } = await buildToolPayloadMessage(archeryGroups);
+            const { content: errorPayload } = await buildToolPayloadMessage(combinedArcheryGroups);
             const { truncateToolPayload: truncateErrPayload } = require('../vcpLoop/toolPayloadTruncator.js');
             currentMessagesForNonStreamLoop.push({ role: 'user', content: truncateErrPayload(errorPayload, {
               toolNames: archeryCalls.map(call => call.name),
@@ -546,8 +713,9 @@ class NonStreamHandler {
           if (archeryStatusSummaryItems.length > 0) {
             visibleToolResults.push(`\n[本轮工具调用摘要:]\n${archeryStatusSummaryItems.join('；')}。\n[本轮工具调用摘要结束]\n`);
           }
-          conversationHistoryForClient.push(formatToolResultBatch(visibleToolResults, enableRoleDivider));
+          conversationHistoryForClient.push(noteToolBatch(formatToolResultBatch(visibleToolResults, enableRoleDivider)));
 
+          await loopBreakpoint();
           throwIfAborted(abortController.signal);
           if (res.writableEnded || res.destroyed) { rollKeeper.reset(); return; }
           const archeryBudgetNotice = checkLoopBudget(currentMessagesForNonStreamLoop);
@@ -557,7 +725,7 @@ class NonStreamHandler {
           }
           const recursionBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
           const recursionReadResult = await readNonStreamResponseWithSemanticRetry({
-            fetchResponse: () => fetchNonStreamCompletion(recursionBody, `archery_error_depth_${recursionDepth}`),
+            fetchResponse: () => fetchNonStreamCompletion(recursionBody, `archery_error_depth_${recursionDepth}`, recursionDepth + 2),
             retries: isClaudeBridgeModel(recursionBody.model) ? 1 : apiRetries,
             delay: apiRetryDelay,
             debugMode: DEBUG_MODE,
@@ -598,7 +766,7 @@ class NonStreamHandler {
         }
 
         if (normalCalls.length === 0) {
-          conversationHistoryForClient.push(formatToolResultBatch(visibleToolResults, enableRoleDivider));
+          conversationHistoryForClient.push(noteToolBatch(formatToolResultBatch(visibleToolResults, enableRoleDivider)));
           completed = validUpstreamTurns && archeryErrorContents.length === 0;
           break;
         }
@@ -676,7 +844,7 @@ class NonStreamHandler {
         if (toolStatusSummaryItems.length > 0) {
           visibleToolResults.push(`\n[本轮工具调用摘要:]\n${toolStatusSummaryItems.join('；')}。\n[本轮工具调用摘要结束]\n`);
         }
-        conversationHistoryForClient.push(formatToolResultBatch(visibleToolResults, enableRoleDivider));
+        conversationHistoryForClient.push(noteToolBatch(formatToolResultBatch(visibleToolResults, enableRoleDivider)));
 
         const toolResultsTextForRAG = JSON.stringify([...toolResults.flatMap(result => result.content), ...archeryErrorContents], (k, v) =>
           (k === 'url' || k === 'image_url') && typeof v === 'string' && v.startsWith('data:') ? "[Omitted]" : v
@@ -695,7 +863,8 @@ class NonStreamHandler {
             callId: normalCalls[index]?.[NATIVE_CALL_ID],
             parts: result.contentForAI ?? result.content
           })),
-          ...archeryGroups
+          ...archeryGroups,
+          ...textProtocolErrorGroups
         ];
         let payloadForLoop;
         if (ownedCalls) {
@@ -715,6 +884,8 @@ class NonStreamHandler {
           break;
         }
 
+        await loopBreakpoint();
+        if (abortController?.signal.aborted || res.writableEnded || res.destroyed) break;
         const loopBudgetNotice = checkLoopBudget(currentMessagesForNonStreamLoop);
         if (loopBudgetNotice) {
           conversationHistoryForClient.push(loopBudgetNotice);
@@ -722,7 +893,7 @@ class NonStreamHandler {
         }
         const recursionBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
         const recursionReadResult = await readNonStreamResponseWithSemanticRetry({
-          fetchResponse: () => fetchNonStreamCompletion(recursionBody, `tool_loop_depth_${recursionDepth}`),
+          fetchResponse: () => fetchNonStreamCompletion(recursionBody, `tool_loop_depth_${recursionDepth}`, recursionDepth + 2),
           retries: isClaudeBridgeModel(recursionBody.model) ? 1 : apiRetries,
           delay: apiRetryDelay,
           debugMode: DEBUG_MODE,
