@@ -1,7 +1,7 @@
 # VCPToolBox 服务端核心定制账本（LOCAL_PATCH_LEDGER）
 
 > 维护仓库：`C:\VCP\VCPToolBox`（个人分支 `personal/main` → `origin`，官方上游 `upstream/main`）  
-> 建立日期：2026-12-07｜对应上游基线：`66e8d5af`（2026-11-29）  
+> 建立日期：2026-12-07｜对应上游基线：`66e8d5af`（2026-11-29）+ 2026-12-08 选择性同步至 `b4afaaad`（排除 LocalTrustVault 与 Vexus 冷热一体）  
 > 用途：明确区分「必须守住的核心护城河 / 可上捐官方 PR / 已退役项 / 待审阅观察项」，作为后续隔离 Worktree 合并上游与回归验收的唯一事实依据。
 
 ---
@@ -216,7 +216,30 @@
 
 ---
 
-## 五、退役记录与现存非侵入说明
+## 五、选择性上游同步记录（2026-12-08，`66e8d5af..b4afaaad`）
+
+在保留 K1–K10 全部本地护栏前提下，于隔离 Worktree 选择性摘取上游新能力与稳定小修：
+
+- **已接入核心能力**：
+  1. **工具调用极简协议纠错**（`modules/vcpLoop/protocolCorrection.js`）：覆盖文本块冲突/畸变/缺失 `tool_name`/角色插件错位及原生 FC 整批被拒的内存态纠偏重试；保留本地 `maskNextPromptRegions`（K1）、`VCP_TOOL_BLOCK_INCOMPLETE` 未闭合契约与 `length` 截断不重发语义。
+  2. **工具循环断点压缩（默认关闭）**（`modules/vcpLoop/breakpointCompaction*.js`、`docs/LOOP_CONTEXT_COMPACTION.md`）与 **Gemini 图片缓存保护网关**（`modules/geminiContextImages.js`）。
+  3. **MemoryThread v1（V脉络后端 + `LightMemo(investigate)`）**（`modules/memoryThread*.js`、`routes/memoryThreads.js`、`modules/lightMemoInvestigation.js`、`ToolConfigs/memory_thread.json`）：路由挂载于 `/admin_api/memory/threads`，归档目录 `MemoryThreadArchive/` 已忽略入库。
+  4. **JEV 工具调用审查（默认关闭）**（`modules/jevToolReview.js`、`routes/admin/config.js`、`ToolConfigs/jev_tool_review.json`、`AdminPanel-Vue` 审核视图）：先于人工规则运行、失败安全转人工。
+  5. **实用小修**：`WeatherReporter` 迁至 `weatheralert/v1`、`UrlFetch` HTTP 解压/编码防乱码、`ImageFileServer` 媒体扩展名补齐、`RAGDiaryPlugin` 单本刷新与修饰符/标签监听修复、插件空配置回退全局 ENV 与 `configSchema` 分组、`ToolCallRecordQuery` 多 ID 批量（保留 K8 `caller=all/*`）、`DailyNoteManager` JEV 二次筛选与 `archive` 命令、`DailyNote` `preserveFileUrls`、`VCPTaskAssistant` 10 分钟超时及 `VideoGenerator` MiniMax-H3 适配。
+- **明确排除的两项上游架构大改**（待上游稳定并经主人授权后再评估）：
+  1. `LocalTrustVault` 本地信任库与鉴权物理深隔离（`17dad9cb` 系，上游文档明示中间态勿直接部署）。
+  2. `Vexus` 冷热一体与 TDB 退役（`29ae7003` / `8bb2336e` / `bff8b913` 系）。
+- **本机解耦适配（未来跟进上述大改时可直接回归官方）**：
+  - `modules/memoryThreadBackend.js`：不引入冷热一体 Rust 二进制；当旧版 native `hydrateChunksByIds` 省略 `chunkOrdinal`/`revision` 时，从同一 `VectorStore/knowledge_base.sqlite`（WAL 模式）只读补齐 `chunks.chunk_index` 与 `files.checksum`（单测 `tests/memoryThreadSqliteBackfill.test.js`）。
+  - `modules/jevToolReview.js`：解除 `./trustRuntime` 硬依赖，默认以 `process.env.Key` / `VCP_Key` / `JEV_API_KEY` 脱敏；`ToolConfigs/jev_tool_review.json` 初始为关闭且空规则，不含 `VCPSafe` 规则。
+- **本轮新增回归验收命令**：
+  ```powershell
+  node --test tests/protocolCorrection.test.js tests/breakpointCompaction*.test.js tests/geminiContextImages.test.js tests/memoryThread*.test.js tests/jevToolReview.test.js tests/dailyNoteManager*.test.js tests/pluginEmptyConfigGlobalFallback.test.js tests/urlFetchDirectHttpDecoding.test.js tests/imageFileServerPathSecurity.test.js Plugin/WeatherReporter/weather-reporter.test.js
+  ```
+
+---
+
+## 六、退役记录与现存非侵入说明
 
 ### 已退役（2026-12-07 获主人授权执行）
 
@@ -247,7 +270,7 @@
 
 ---
 
-## 六、标准隔离 Worktree 同步 SOP
+## 七、标准隔离 Worktree 同步 SOP
 
 ```powershell
 # 1. 只读体检（不改主库）
