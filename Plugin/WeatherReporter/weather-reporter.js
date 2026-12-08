@@ -2,7 +2,8 @@
 const fs = require('fs').promises;
 const path = require('path');
 const dotenv = require('dotenv');
-const { getFreshWeather } = require('./weather-data');
+const { setTimeout: delay } = require('node:timers/promises');
+const { getFreshWeather, mergeWeatherCache, isRecent, parseWeatherTime } = require('./weather-data');
 const { fetchUapiWeather } = require('./uapi-weather');
 
 // Load main config.env from project root
@@ -23,13 +24,40 @@ function safeErrorMessage(error) {
   return message.replace(/([?&]key=)[^&\s]+/gi, '$1[redacted]').slice(0, 240);
 }
 
-// node-fetch v3 uses AbortSignal; its signal also covers response body consumption.
-async function requestWeather(url, timeoutMs = 10000) {
-  const { default: fetch } = await import('node-fetch');
-  try {
-    return await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-  } catch (error) {
-    throw new Error(`天气请求失败：${error.name === 'AbortError' ? '请求超过 10 秒' : safeErrorMessage(error)}`);
+async function requestWeather(url, timeoutMs = 10_000) {
+  const { default: fetch, Response } = await import('node-fetch');
+  const deadline = performance.now() + timeoutMs;
+  for (let attempt = 0; ; attempt++) {
+    const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
+    const budget = attempt === 0 ? Math.max(1, Math.floor(remaining / 2)) : remaining;
+    let wait = Math.min(250, Math.floor(timeoutMs / 20));
+    let canRetryBody = true;
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(budget), size: 2 * 1024 * 1024 });
+      const { status, statusText, headers } = response;
+      const retryable = status === 429 || status >= 500;
+      canRetryBody = response.ok;
+      const retryAfter = headers.get('retry-after');
+      if (retryAfter && retryable) {
+        const ms = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
+        if (Number.isFinite(ms)) wait = Math.max(wait, ms);
+      }
+      if (attempt === 0 && retryable && performance.now() + wait + 1 < deadline) {
+        response.body?.destroy();
+      } else {
+        // Buffer here so body stalls are inside the retry/timeout boundary too.
+        const body = await response.text();
+        return new Response(body, { status, statusText, headers });
+      }
+    } catch (error) {
+      const transient = error.name === 'AbortError' || error.code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+        ['EAI_AGAIN', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'ENETUNREACH'].includes(error.code);
+      if (!canRetryBody || !transient || attempt > 0 || performance.now() + wait + 1 >= deadline) {
+        const message = error.name === 'AbortError' ? '请求超时' : safeErrorMessage(error);
+        throw new Error(`天气请求失败：${message}`);
+      }
+    }
+    await delay(wait);
   }
 }
 
@@ -247,31 +275,55 @@ async function get24HourForecast(cityId, weatherKey, weatherUrl) {
   }
 }
 
-// Function to get Weather Warning from City ID
-async function getWeatherWarning(cityId, weatherKey, weatherUrl) {
-  if (!cityId || !weatherKey || !weatherUrl) {
-    console.error('[WeatherReporter] City ID, Weather Key or Weather URL is missing for getWeatherWarning.');
+// Function to get Weather Alerts (QWeather Weather Alert API v1)
+// 旧接口 /v7/warning/now 已停用（403 Deprecated，2026-12-01 发现），改用
+// /weatheralert/v1/current/{lat}/{lon}，并映射回原来的 warning 字段，下游不用改。
+function mapWeatherAlert(a) {
+  const code = a?.messageType?.code || 'alert';
+  return {
+    id: a?.id,
+    title: a?.headline,
+    sender: a?.senderName,
+    pubTime: a?.issuedTime,
+    startTime: a?.effectiveTime || a?.onsetTime,
+    endTime: a?.expireTime,
+    status: code === 'cancel' ? 'cancel' : 'active',
+    severity: a?.severity,
+    severityColor: a?.color?.code,
+    typeName: a?.eventType?.name,
+    type: a?.eventType?.code,
+    text: a?.description,
+    instruction: a?.instruction,
+  };
+}
+
+async function getWeatherWarning(latitude, longitude, weatherKey, weatherUrl) {
+  if (!latitude || !longitude || !weatherKey || !weatherUrl) {
+    console.error('[WeatherReporter] Latitude, longitude, Weather Key or Weather URL is missing for getWeatherWarning.');
     return { success: false, data: null, error: new Error('Missing parameters for getWeatherWarning.') };
   }
 
-  const warningUrlEndpoint = `https://${weatherUrl}/v7/warning/now?location=${cityId}&key=${weatherKey}`;
+  const lat = Number(latitude).toFixed(2);
+  const lon = Number(longitude).toFixed(2);
+  const alertUrlEndpoint = `https://${weatherUrl}/weatheralert/v1/current/${lat}/${lon}?localTime=true&lang=zh&key=${weatherKey}`;
 
   try {
-    console.error(`[WeatherReporter] Fetching weather warning for city ID: ${cityId}`);
-    const response = await requestWeather(warningUrlEndpoint);
+    console.error(`[WeatherReporter] Fetching weather alerts for ${lat},${lon}`);
+    const response = await requestWeather(alertUrlEndpoint);
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new Error(`QWeather Weather Warning API failed: ${response.status} ${errorText.substring(0, 200)}`);
+      throw new Error(`QWeather Weather Alert API failed: ${response.status} ${errorText.substring(0, 200)}`);
     }
 
     const data = await response.json();
-    if (data.code === '200') {
-      console.error(`[WeatherReporter] Successfully fetched weather warning for ${cityId}.`);
-      // The 'warning' field might be empty if no warnings exist
-      return { success: true, data: data.warning || [], error: null };
+    if (data && Array.isArray(data.alerts)) {
+      console.error(`[WeatherReporter] Successfully fetched weather alerts (${data.alerts.length}).`);
+      return { success: true, data: data.alerts.map(mapWeatherAlert), error: null };
+    } else if (data?.metadata?.zeroResult) {
+      return { success: true, data: [], error: null };
     } else {
-      throw new Error(`Failed to get weather warning for ${cityId}. API returned code ${data.code}`);
+      throw new Error('Weather Alert API returned an unexpected response.');
     }
   } catch (error) {
     console.error(`[WeatherReporter] Error fetching weather warning: ${safeErrorMessage(error)}`);
@@ -398,7 +450,7 @@ function formatWeatherInfo(data, { cached = false, error = '' } = {}) {
   let current = `【天气信息】${data.city || process.env.VarCity || ''}\n`;
   current += `来源: ${data.provider === 'uapi' ? 'UAPI' : '和风天气'}\n`;
   current += `获取时间: ${time(data.lastUpdate)}\n`;
-  current += `观测时间: ${time(data.sourceUpdatedAt || data.lastUpdate)}\n`;
+  current += data.now ? `观测时间: ${time(data.now.obsTime)}\n` : `数据更新时间: ${time(data.sourceUpdatedAt)}\n`;
   if (cached) current += `状态: 刷新失败，以下为 3 小时有效期内的缓存。${error}\n`;
   if (data.now) {
     current += `【当前天气】${data.now.text}，温度 ${value(data.now.temp)}℃，${wind(data.now.windDir, data.now.windScale)}\n`;
@@ -521,7 +573,7 @@ async function fetchQWeather() {
     getAirQuality(latitude, longitude, weatherKey, weatherUrl),
     getSolarElevationAngle(latitude, longitude, altitude, date, time, tzParam, weatherKey, weatherUrl),
     get24HourForecast(cityId, weatherKey, weatherUrl),
-    getWeatherWarning(cityId, weatherKey, weatherUrl),
+    getWeatherWarning(latitude, longitude, weatherKey, weatherUrl),
     getNDayForecast(cityId, weatherKey, weatherUrl, forecastDays),
     getMoonPhase(cityId, weatherKey, weatherUrl),
   ]);
@@ -536,10 +588,18 @@ async function fetchQWeather() {
   if (!nowResult.data && !hourlyForecast?.length && !forecast?.length && !weatherWarning?.length) {
     throw lastError || new Error('和风天气未返回有效天气数据。');
   }
+  const fetchedAt = Date.now();
+  const lastUpdate = new Date(fetchedAt).toISOString();
+  const forecastUpdatedAt = {
+    hourly: hourlyForecast?.length ? hourlyResult.updatedAt || lastUpdate : null,
+    daily: forecast?.length ? forecastResult.updatedAt || lastUpdate : null,
+  };
+  const sourceUpdatedAt = [nowResult.data?.obsTime, ...Object.values(forecastUpdatedAt)]
+    .filter(time => isRecent(time, fetchedAt))
+    .sort((a, b) => parseWeatherTime(b) - parseWeatherTime(a))[0];
   return {
     provider: 'qweather', requestedCity: varCity, city: cityInfo.name,
-    lastUpdate: new Date().toISOString(),
-    sourceUpdatedAt: nowResult.data?.obsTime || hourlyResult.updatedAt || forecastResult.updatedAt,
+    lastUpdate, sourceUpdatedAt, forecastUpdatedAt,
     now: nowResult.data, hourly: hourlyForecast, warning: weatherWarning, daily: forecast,
     moon: moonPhase, airQuality, solarAngle,
   };
@@ -572,7 +632,12 @@ async function fetchAndCacheWeather() {
     const city = cityCache.get(requestedCity)?.name || requestedCity;
     raw = await fetchUapiWeather(city, requestWeather, requestedCity);
   }
-  const data = getFreshWeather(raw);
+  const fresh = getFreshWeather(raw);
+  if (!fresh.forecastUpdatedAt) {
+    fresh.forecastUpdatedAt = { hourly: fresh.sourceUpdatedAt, daily: fresh.sourceUpdatedAt };
+  }
+  const needsCache = !fresh.now || !fresh.hourly.some(row => !row.obsTime) || !fresh.daily.length;
+  const data = needsCache ? mergeWeatherCache(fresh, await getCachedWeather()) : fresh;
   const formatted = formatWeatherInfo(data);
   // A cache write failure should not discard a valid live result.
   try {

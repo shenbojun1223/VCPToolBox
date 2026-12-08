@@ -216,6 +216,14 @@ Plugin/ChromeBridge/ChromeScripts
 Plugin/ChromeBridge/managed-extension-stage
 Plugin/ChromeBridge/managed-profile
 Plugin/VCPTimeLine/config.json
+Plugin/DoubaoGen/.doubao_api_cache.json
+Plugin/SunoMusicGen/.suno_api_cache.json
+Plugin/JapaneseHelper/online_cache.json
+Plugin/JapaneseHelper/provider_circuit.json
+Plugin/ProjectAnalyst/file_cache/
+Plugin/Randomness/data/active_decks.json
+Plugin/SkillBridge/**/bin/
+Plugin/SkillBridge/**/obj/
 
 # Agent 插件执行态
 Plugin/AgentAssistant/agent_scores.json
@@ -343,3 +351,6 @@ image/cpa-image-recovery-*/
 /.vcp-native-archive/
 # Local SoVITS voice catalog (copied from VChat, not source)
 Plugin/MimoDubbing/presets.json
+
+# MemoryThread persisted requests and raw chunks
+/MemoryThreadArchive/
