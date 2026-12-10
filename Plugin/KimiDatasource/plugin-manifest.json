@@ -1,0 +1,64 @@
+{
+  "manifestVersion": "1.0.0",
+  "name": "KimiDatasource",
+  "version": "1.0.0",
+  "displayName": "Kimi 受控只读数据源",
+  "description": "按源白名单查询 Kimi 金融数据与资讯。工具调用前验证 5h/7d 额度并阻断 OOS 窗口，文件只作短文本预览。",
+  "author": "Kerr",
+  "pluginType": "synchronous",
+  "entryPoint": { "type": "nodejs", "command": "node KimiDatasource.js" },
+  "communication": { "protocol": "stdio", "timeout": 45000 },
+  "requiresAdmin": false,
+  "configSchema": {
+    "KIMI_CPA_AUTH_DIR": "string",
+    "KIMI_CPA_AUTH_FILE": "string",
+    "KIMI_ALLOWED_SOURCES": "string",
+    "KIMI_OOS_GUARD_ENABLED": "string",
+    "KIMI_OOS_START": "string",
+    "KIMI_OOS_END": "string",
+    "KIMI_MAX_5H_RATIO": "string",
+    "KIMI_MAX_7D_RATIO": "string",
+    "KIMI_RESEARCH_MAX_5H_RATIO": "string",
+    "KIMI_RESEARCH_MAX_7D_RATIO": "string",
+    "KIMI_TIMEOUT_MS": "string",
+    "KIMI_MAX_OUTPUT_CHARS": "string"
+  },
+  "configSchemaDescriptions": {
+    "KIMI_CPA_AUTH_DIR": "CPA 只读凭据目录。",
+    "KIMI_CPA_AUTH_FILE": "可选，覆盖扫描目录的凭据文件路径。不得填令牌。",
+    "KIMI_ALLOWED_SOURCES": "逗号分隔、整体覆盖源白名单。默认不含 wind 与 dongcai。",
+    "KIMI_OOS_GUARD_ENABLED": "true 或 false，默认 true。",
+    "KIMI_OOS_START": "保护窗口起始日（含），默认 2024-01-01。",
+    "KIMI_OOS_END": "保护窗口结束日（含），默认 2025-12-31。",
+    "KIMI_MAX_5H_RATIO": "常规源 5h 已用占比上限，默认 0.65。",
+    "KIMI_MAX_7D_RATIO": "常规源 7d 已用占比上限，默认 0.75。",
+    "KIMI_RESEARCH_MAX_5H_RATIO": "研报源 5h 已用占比上限，默认 0.45。",
+    "KIMI_RESEARCH_MAX_7D_RATIO": "研报源 7d 已用占比上限，默认 0.60。",
+    "KIMI_TIMEOUT_MS": "单请求超时，默认 30000 ms，范围 1000–40000。",
+    "KIMI_MAX_OUTPUT_CHARS": "输出字符上限，默认 12000。"
+  },
+  "capabilities": {
+    "invocationCommands": [
+      {
+        "command": "list_sources",
+        "description": "列出允许的数据源、耗额档位、用途和预算/OOS 配置，不访问网络。\n参数：无；没有 source 与 api_name 时的默认命令。",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」KimiDatasource「末」,\ncommand:「始」list_sources「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "check_usage",
+        "description": "查询双窗已用及剩余额度、东八区重置时间，显示常规与研报门禁状态。\n参数：无。",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」KimiDatasource「末」,\ncommand:「始」check_usage「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "get_desc",
+        "description": "取白名单内数据源的 API 文档，不受重度预算门禁阻断。\n参数：source（必需）。仅提供 source 时默认为本命令。",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」KimiDatasource「末」,\ncommand:「始」get_desc「末」,\nsource:「始」stock_finance_data「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "call",
+        "description": "对允许的数据源执行只读查询。\n参数：source、api_name（必需），params（可选，JSON 对象或其字符串）。有 api_name 时默认本命令。示例的 api_name 必须替换为 get_desc 返回的真实名称，并按文档补足 params。\nOOS 默认阻断 2024-01-01 至 2025-12-31（含）的日期、重叠区间和自然语言保护年份；保护期之前的起始日必须有明确结束日。额度不可验证或任一窗口达到阈值时停止，可回退 VSearch 或 UrlFetch。file_path/filepath 改为上游虚拟 CSV 路径；不在宿主创建文件。",
+        "example": "<<<[TOOL_REQUEST]>>>\ntool_name:「始」KimiDatasource「末」,\ncommand:「始」call「末」,\nsource:「始」stock_finance_data「末」,\napi_name:「始」替换为文档中的 API 名称「末」,\nparams:「始」{}「末」\n<<<[END_TOOL_REQUEST]>>>"
+      }
+    ]
+  }
+}
