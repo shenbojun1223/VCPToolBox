@@ -42,6 +42,11 @@ const {
   downloadDesktopLoomApps,
   uploadDesktopLoomApps,
 } = require("../sync/desktop-loom");
+const {
+  compareDesktopLoomSkillManifest,
+  downloadDesktopLoomSkills,
+  uploadDesktopLoomSkills,
+} = require("../sync/desktop-loom-skill");
 const { registerWire14Routes } = require("../wire14");
 
 function entityStage(type) {
@@ -200,6 +205,40 @@ function registerRoutes(app, { syncToken, appDataPath, centralSync = null }) {
       sendHttpError(res, 500, error, {
         code: "SYNC_DESKTOP_LOOM_READ_FAILED",
         stage: "owner_metadata",
+      });
+    }
+  });
+
+  // Desktop-only LoomSkill sync (PC-to-PC only; VCPMobile does not have Loom).
+  router.post("/desktop/loom-skill-manifest", express.json({ limit: "10mb" }), async (req, res) => {
+    try {
+      res.json(await compareDesktopLoomSkillManifest(appDataPath, req.body || {}));
+    } catch (error) {
+      sendHttpError(res, 500, error, {
+        code: "SYNC_DESKTOP_LOOM_SKILL_MANIFEST_FAILED",
+        stage: "desktop_loom_skill_manifest",
+      });
+    }
+  });
+
+  router.post("/desktop/download-loom-skills", express.json({ limit: "10mb" }), async (req, res) => {
+    try {
+      res.json(await downloadDesktopLoomSkills(appDataPath, req.body?.items));
+    } catch (error) {
+      sendHttpError(res, 500, error, {
+        code: "SYNC_DESKTOP_LOOM_SKILL_READ_FAILED",
+        stage: "desktop_loom_skill_download",
+      });
+    }
+  });
+
+  router.post("/desktop/upload-loom-skills", express.json({ limit: "10mb" }), async (req, res) => {
+    try {
+      res.json(await uploadDesktopLoomSkills(appDataPath, req.body?.items));
+    } catch (error) {
+      sendHttpError(res, 500, error, {
+        code: "SYNC_DESKTOP_LOOM_SKILL_WRITE_FAILED",
+        stage: "desktop_loom_skill_upload",
       });
     }
   });

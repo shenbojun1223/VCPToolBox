@@ -89,6 +89,7 @@ async function initializeRoutes(app, pluginConfig, projectBasePath) {
     fs.mkdir(path.join(appDataPath, "Agents"), { recursive: true }),
     fs.mkdir(path.join(appDataPath, "AgentGroups"), { recursive: true }),
     fs.mkdir(path.join(appDataPath, "LoomApps"), { recursive: true }),
+    fs.mkdir(path.join(appDataPath, "LoomSkills"), { recursive: true }),
     fs.mkdir(path.join(appDataPath, "UserData", "attachments"), { recursive: true }),
   ]);
 

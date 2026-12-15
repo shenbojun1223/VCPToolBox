@@ -119,6 +119,19 @@ function initDb(dbPath) {
     )
   `);
 
+  // Desktop-only LoomSkill index (PC-to-PC sync only; VCPMobile has no Loom).
+  // A skill is a single <skillId>.skill.json file rather than a bundle directory,
+  // so this row tracks file_path and needs no mid-write quarantine marker.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS desktop_loom_skill_index (
+      id TEXT PRIMARY KEY,
+      file_path TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      deleted_at INTEGER DEFAULT NULL
+    )
+  `);
+
   const logger = getLogger();
   logger.logInfo("reconcile", "数据库初始化完成。");
   return db;
@@ -427,6 +440,46 @@ function softDeleteDesktopLoomAppIndex(id, deletedAt = Date.now(), dirPath = "")
     .run({ deletedAt, dirPath: String(dirPath || ""), id });
 }
 
+function getDesktopLoomSkillIndex(id) {
+  if (!db) return null;
+  return db
+    .prepare("SELECT * FROM desktop_loom_skill_index WHERE id = ?")
+    .get(id);
+}
+
+function getDesktopLoomSkills() {
+  if (!db) return [];
+  return db.prepare("SELECT * FROM desktop_loom_skill_index").all();
+}
+
+function upsertDesktopLoomSkillIndex(id, filePath, hash, updatedAt = Date.now()) {
+  if (!db) return;
+  db.prepare(`
+    INSERT INTO desktop_loom_skill_index (id, file_path, hash, updated_at, deleted_at)
+    VALUES (?, ?, ?, ?, NULL)
+    ON CONFLICT(id) DO UPDATE SET
+      file_path = excluded.file_path,
+      hash = excluded.hash,
+      updated_at = excluded.updated_at,
+      deleted_at = NULL
+  `).run(id, filePath, hash, updatedAt);
+}
+
+function softDeleteDesktopLoomSkillIndex(id, deletedAt = Date.now(), filePath = "") {
+  if (!db) return;
+  return db
+    .prepare(
+      `INSERT INTO desktop_loom_skill_index (id, file_path, hash, updated_at, deleted_at)
+       VALUES (@id, @filePath, '', @deletedAt, @deletedAt)
+       ON CONFLICT(id) DO UPDATE SET
+         deleted_at = CASE
+           WHEN desktop_loom_skill_index.deleted_at IS NULL THEN @deletedAt
+           ELSE MAX(desktop_loom_skill_index.deleted_at, @deletedAt)
+         END`,
+    )
+    .run({ deletedAt, filePath: String(filePath || ""), id });
+}
+
 /**
  * 软删除实体索引
  * @param {string} id - 实体 ID
@@ -533,15 +586,21 @@ function cleanupOldDeletedRecords() {
       `DELETE FROM desktop_loom_app_index WHERE deleted_at IS NOT NULL AND deleted_at < ?`,
     )
     .run(thirtyDaysAgo);
+  const desktopLoomSkillResult = db
+    .prepare(
+      `DELETE FROM desktop_loom_skill_index WHERE deleted_at IS NOT NULL AND deleted_at < ?`,
+    )
+    .run(thirtyDaysAgo);
 
   if (
     entityResult.changes > 0 ||
     messageResult.changes > 0 ||
     avatarResult.changes > 0 ||
     desktopConfigResult.changes > 0 ||
-    desktopLoomResult.changes > 0
+    desktopLoomResult.changes > 0 ||
+    desktopLoomSkillResult.changes > 0
   ) {
-    logger.logOperation("cleanup", "purge", "batch", "success", `entity=${entityResult.changes} message=${messageResult.changes} avatar=${avatarResult.changes} desktopConfig=${desktopConfigResult.changes} desktopLoom=${desktopLoomResult.changes}`);
+    logger.logOperation("cleanup", "purge", "batch", "success", `entity=${entityResult.changes} message=${messageResult.changes} avatar=${avatarResult.changes} desktopConfig=${desktopConfigResult.changes} desktopLoom=${desktopLoomResult.changes} desktopLoomSkill=${desktopLoomSkillResult.changes}`);
   }
 }
 
@@ -565,6 +624,10 @@ module.exports = {
   getDesktopLoomApps,
   upsertDesktopLoomAppIndex,
   softDeleteDesktopLoomAppIndex,
+  getDesktopLoomSkillIndex,
+  getDesktopLoomSkills,
+  upsertDesktopLoomSkillIndex,
+  softDeleteDesktopLoomSkillIndex,
   softDeleteEntityIndex,
   softDeleteMessageIndex,
   softDeleteAvatarIndex,
