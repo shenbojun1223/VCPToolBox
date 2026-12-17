@@ -44,10 +44,29 @@ const {
   readNdjsonLines,
   decodeNdjsonLine,
 } = require("./transport/ndjson");
-const { parseJsonWithoutDuplicateKeys } = require("./protocol");
+const {
+  WIRE_15_PROTOCOL_VERSION,
+  WIRE_16_PROTOCOL_VERSION,
+  parseJsonWithoutDuplicateKeys,
+} = require("./protocol");
 const { getLogger } = require("./core/logger");
 
 const MAX_MANIFEST_ITEMS = 10_000;
+// Wire 1.5 起 Topic contentHash 以"消息身份叶子" sha256(stableJSON({id,hash})) 级联聚合，
+// 1.6 沿用同一口径。漏掉任一版本会让 contentHash 退回 1.4 的扁平聚合，
+// 导致该版本客户端每个话题恒不匹配、每轮强制全量重算。
+const LEAF_HASH_WIRE_VERSIONS = new Set([
+  WIRE_15_PROTOCOL_VERSION,
+  WIRE_16_PROTOCOL_VERSION,
+]);
+// 1.5 起手机侧清单改为"仅元数据"形状，Owner configHash 改用手机 DTO 口径，
+// 物理话题扫描转严格模式；1.6 复用完全相同的结构化契约，差异只在消息差异帧。
+// 漏掉任一版本会让该版本客户端在 topic_metadata 阶段被判
+// "Manifest item N has unexpected or missing fields" 而整轮同步中止。
+const STRUCTURED_MANIFEST_WIRE_VERSIONS = new Set([
+  WIRE_15_PROTOCOL_VERSION,
+  WIRE_16_PROTOCOL_VERSION,
+]);
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
 const CONTENT_HASH_PATTERN = /^(?:|[a-f0-9]{64})$/;
 
@@ -377,10 +396,11 @@ function normalizeManifestItem(item, manifestType, index, { protocolVersion = "1
       updatedAt: requireTimestamp(item.updatedAt, `Manifest item ${index} updatedAt`),
     };
   }
-  // VCPMobile 1.1.6 TopicManifestLive is metadata-only.
+  // VCPMobile 1.1.6+ TopicManifestLive is metadata-only: five fields, no contentHash.
   // Content hashes belong to Owner aggregation and the separate Topic diff.
+  // Wire 1.6 sends this exact same shape, so it must share the branch.
   // Keep Wire 1.4's six-field contract unchanged.
-  if (manifestType === "topic" && protocolVersion === "1.5") {
+  if (manifestType === "topic" && STRUCTURED_MANIFEST_WIRE_VERSIONS.has(protocolVersion)) {
     requireExactKeys(
       item,
       ["ownerType", "ownerId", "topicId", "configHash", "updatedAt"],
@@ -423,7 +443,7 @@ async function localManifest14(manifestType, targetedOwners, appDataPath, { prot
           updatedAt: requireTimestamp(row.updated_at, `Owner ${row.id} updatedAt`),
         }
       : { ownerType: row.type, ownerId: row.id, deletedAt: row.deleted_at });
-    if (protocolVersion === "1.5") {
+    if (STRUCTURED_MANIFEST_WIRE_VERSIONS.has(protocolVersion)) {
       // Mobile config hashes describe the raw-config DTO, not desktop sanitized data.
       // Owner content aggregation is handled separately; do not reuse the legacy index root.
       const live = items.filter((item) => item.deletedAt === undefined);
@@ -500,7 +520,7 @@ async function localManifest14(manifestType, targetedOwners, appDataPath, { prot
     return [...byIdentity.values()];
   }
 
-  const items = (await scanPhysicalTopics(appDataPath, protocolVersion === "1.5"
+  const items = (await scanPhysicalTopics(appDataPath, STRUCTURED_MANIFEST_WIRE_VERSIONS.has(protocolVersion)
     ? { strict: true, targetedOwners }
     : {})).filter((item) =>
     !targetedOwners || targetedOwners.has(identityKey(item, "owner"))
@@ -517,7 +537,7 @@ async function localManifest14(manifestType, targetedOwners, appDataPath, { prot
       byIdentity.set(identityKey(item, "topic"), item);
     }
   }
-  if (protocolVersion === "1.5") {
+  if (STRUCTURED_MANIFEST_WIRE_VERSIONS.has(protocolVersion)) {
     for (const item of byIdentity.values()) {
       if (item.deletedAt !== undefined) continue;
       const state = await desktopMessageState14(appDataPath, item, { protocolVersion });
@@ -741,7 +761,7 @@ async function desktopMessageState14(appDataPath, state, { protocolVersion = "1.
     contentHash: aggregateHashes14(
       [...messages.entries()]
         .filter(([, item]) => item.deletedAt == null)
-        .map(([id, item]) => protocolVersion === "1.5"
+        .map(([id, item]) => LEAF_HASH_WIRE_VERSIONS.has(protocolVersion)
           ? crypto.createHash("sha256")
               .update(stableStringify14({ id, hash: item.hash }))
               .digest("hex")
@@ -791,12 +811,22 @@ async function handleMessageDiff14(payload, appDataPath, { protocolVersion = "1.
       const mobileHasTombstones = Object.values(state.messages).some((item) =>
         Object.prototype.hasOwnProperty.call(item, "deletedAt")
       );
+      const wire16 = protocolVersion === WIRE_16_PROTOCOL_VERSION;
       if (desktop.contentHash === state.contentHash && !mobileHasTombstones) {
-        results.push({ ...identity, ok: true, pullMessageIds: [], pushTopic: false, deleteMessages: [] });
+        results.push(wire16
+          ? { ...identity, ok: true, pullAll: false, pullMessageIds: [], pushMessageIds: [], pushDeletedMessages: [], deleteMessages: [] }
+          : { ...identity, ok: true, pullMessageIds: [], pushTopic: false, deleteMessages: [] });
+        continue;
+      }
+      // Wire 1.6：手机侧状态完全为空的话题直接整话题拉取，省去逐 ID 清单。
+      if (wire16 && Object.keys(state.messages).length === 0) {
+        results.push({ ...identity, ok: true, pullAll: true, pullMessageIds: [], pushMessageIds: [], pushDeletedMessages: [], deleteMessages: [] });
         continue;
       }
       const pullMessageIds = [];
       const deleteMessages = [];
+      const pushMessageIds = [];
+      const pushDeletedMessages = [];
       let pushTopic = false;
       for (const [msgId, remote] of desktop.messages) {
         const local = state.messages[msgId];
@@ -807,6 +837,7 @@ async function handleMessageDiff14(payload, appDataPath, { protocolVersion = "1.
         }
         if (localDeleted) {
           pushTopic = true;
+          pushDeletedMessages.push({ msgId, deletedAt: local.deletedAt });
           continue;
         }
         if (!local) {
@@ -816,15 +847,30 @@ async function handleMessageDiff14(payload, appDataPath, { protocolVersion = "1.
             remote.updatedAt > local.updatedAt ||
             (remote.updatedAt === local.updatedAt && remote.hash > local.messageHash)
           ) pullMessageIds.push(msgId);
-          else pushTopic = true;
+          else {
+            pushTopic = true;
+            pushMessageIds.push(msgId);
+          }
         }
       }
       for (const msgId of Object.keys(state.messages)) {
-        if (!desktop.messages.has(msgId)) pushTopic = true;
+        if (!desktop.messages.has(msgId)) {
+          pushTopic = true;
+          const local = state.messages[msgId];
+          if (local && Object.prototype.hasOwnProperty.call(local, "deletedAt")) {
+            pushDeletedMessages.push({ msgId, deletedAt: local.deletedAt });
+          } else {
+            pushMessageIds.push(msgId);
+          }
+        }
       }
       pullMessageIds.sort();
+      pushMessageIds.sort((left, right) => left.localeCompare(right));
+      pushDeletedMessages.sort((left, right) => left.msgId.localeCompare(right.msgId));
       deleteMessages.sort((left, right) => left.msgId.localeCompare(right.msgId));
-      results.push({ ...identity, ok: true, pullMessageIds, pushTopic, deleteMessages });
+      results.push(wire16
+        ? { ...identity, ok: true, pullAll: false, pullMessageIds, pushMessageIds, pushDeletedMessages, deleteMessages }
+        : { ...identity, ok: true, pullMessageIds, pushTopic, deleteMessages });
     } catch (error) {
       getLogger().logOperation(
         "messages",

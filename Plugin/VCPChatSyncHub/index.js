@@ -240,6 +240,8 @@ async function initializeRoutes(app, pluginConfig, projectBasePath) {
             "info",
             `mobileVersion=${mobileLabel}, wire=${connection.protocolVersion}, pluginVersion=${manifest.version}`,
           );
+          // versions[] 结构化握手形状自 Wire 1.5 起保持不变，1.6 复用同一入口；
+          // 实际版本由 negotiateWire15VersionCheck 按集合判定，并在 ACK 中原样回显。
           if (isWire15VersionCheck(payload)) {
             const { ack, peer } = negotiateWire15VersionCheck(payload, {
               desktopPluginVersion: manifest.version,
@@ -250,7 +252,7 @@ async function initializeRoutes(app, pluginConfig, projectBasePath) {
               "version_check",
               "mobile",
               "info",
-              `wire15 mobileApp=${peer.mobileAppVersion}, backendMode=legacy`,
+              `structured handshake wire=${connection.protocolVersion}, mobileApp=${peer.mobileAppVersion}, backendMode=legacy`,
             );
             return ack;
           }

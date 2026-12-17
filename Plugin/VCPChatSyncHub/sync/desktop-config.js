@@ -10,7 +10,7 @@ const {
 } = require("../core/db");
 const { stableStringify, computeDtoHash } = require("../core/hash");
 const { acquireLock } = require("../utils/lock");
-const { sanitizeId } = require("./entity");
+const { sanitizeId, writeIntentLock } = require("./entity");
 const {
   extractAgentDTO,
   extractGroupDTO,
@@ -178,6 +178,35 @@ async function downloadDesktopConfigs(items, { ownerDto = false } = {}) {
   return { items: results };
 }
 
+const RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200];
+
+async function replaceFileAtomic(filePath, serialized) {
+  const tempPath = `${filePath}.tmp_${process.pid}_${Date.now()}`;
+  try {
+    await fs.writeFile(tempPath, serialized, "utf8");
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.rename(tempPath, filePath);
+        return;
+      } catch (error) {
+        // On Windows an open read handle on the destination turns rename into
+        // EPERM (errno -4048). That is a transient sharing violation, not a
+        // permission problem, so retry briefly before giving up.
+        if (error.code !== "EPERM" || attempt >= RENAME_RETRY_DELAYS_MS.length) {
+          throw error;
+        }
+        await new Promise((resolve) =>
+          setTimeout(resolve, RENAME_RETRY_DELAYS_MS[attempt]),
+        );
+      }
+    }
+  } finally {
+    // A failed rename would otherwise leave .tmp_<pid>_* litter next to
+    // config.json, which refreshDesktopConfigIndex has to step around.
+    await fs.rm(tempPath, { force: true }).catch(() => {});
+  }
+}
+
 async function uploadDesktopConfigs(appDataPath, items, { ownerDto = false } = {}) {
   const results = [];
   for (const item of Array.isArray(items) ? items : []) {
@@ -200,6 +229,12 @@ async function uploadDesktopConfigs(appDataPath, items, { ownerDto = false } = {
 
     const filePath = resolveConfigPath(appDataPath, type, id);
     await fs.mkdir(path.dirname(filePath), { recursive: true });
+    // The watcher's ingestConfigToDb opens config.json for reading, and an open
+    // read handle makes the rename below fail with EPERM on Windows. entity.js
+    // guards its own writes with this same intent lock; desktop config writes
+    // were the only remaining unguarded path, which is why this path alone left
+    // .tmp_<pid>_* litter behind and reported SYNC_ENTITY_WRITE_FAILED.
+    writeIntentLock.add(id);
     const release = await acquireLock(filePath);
     try {
       let existing = {};
@@ -248,9 +283,7 @@ async function uploadDesktopConfigs(appDataPath, items, { ownerDto = false } = {
       const updatedAt = Number(item.ts) || Date.now();
       const serialized = JSON.stringify(merged, null, 2);
 
-      const tempPath = `${filePath}.tmp_${process.pid}_${Date.now()}`;
-      await fs.writeFile(tempPath, serialized, "utf8");
-      await fs.rename(tempPath, filePath);
+      await replaceFileAtomic(filePath, serialized);
 
       upsertDesktopConfigIndex(id, type, filePath, hash, updatedAt);
       upsertEntityIndex(
@@ -265,6 +298,11 @@ async function uploadDesktopConfigs(appDataPath, items, { ownerDto = false } = {
       results.push({ id, type, success: false, error: error.message });
     } finally {
       release();
+      // Mirror entity.js: hold the intent lock a little past the write so the
+      // watcher's debounced event does not re-ingest a file we just replaced,
+      // then always release it. Never leaving this Set would silently stop the
+      // watcher from indexing this entity for the rest of the process lifetime.
+      setTimeout(() => writeIntentLock.delete(id), 1000);
     }
   }
   return { items: results };

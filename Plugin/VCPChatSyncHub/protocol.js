@@ -8,6 +8,7 @@ const WIRE_PROTOCOL_VERSION = "1.2";
 const STRICT_PLUGIN_VERSION = "1.2.0";
 const WIRE_14_PROTOCOL_VERSION = "1.4";
 const WIRE_15_PROTOCOL_VERSION = "1.5";
+const WIRE_16_PROTOCOL_VERSION = "1.6";
 const EXPECTED_PLUGIN_VERSION = "2.0.0";
 // Wire 1.4 的 ACK 必须广告一份稳定的兼容包版本，不能泄漏会随 manifest
 // 漂移的真实包版本。1.1 广告 1.1.0、1.2 广告 1.2.0 均如此；1.4 客户端
@@ -20,10 +21,19 @@ const SUPPORTED_WIRE_PROTOCOL_VERSIONS = new Set([
   WIRE_PROTOCOL_VERSION,
   WIRE_14_PROTOCOL_VERSION,
   WIRE_15_PROTOCOL_VERSION,
+  WIRE_16_PROTOCOL_VERSION,
 ]);
 const STRICT_WIRE_PROTOCOL_VERSIONS = new Set([
   WIRE_14_PROTOCOL_VERSION,
   WIRE_15_PROTOCOL_VERSION,
+  WIRE_16_PROTOCOL_VERSION,
+]);
+// Wire 1.5 起握手改为 versions[] 结构化声明，1.6 复用完全相同的握手形状，
+// 差异只在消息差异帧契约。因此协商必须回显客户端声明的 wire 版本，
+// 不能写死 1.5——否则 1.6 客户端会因 ACK 版本不符而拒绝连接。
+const STRUCTURED_WIRE_PROTOCOL_VERSIONS = new Set([
+  WIRE_15_PROTOCOL_VERSION,
+  WIRE_16_PROTOCOL_VERSION,
 ]);
 const WIRE_14_PHASES = new Set([
   "owner_metadata",
@@ -288,9 +298,9 @@ function negotiateWire15VersionCheck(payload, { desktopPluginVersion, backendMod
     throw error;
   }
   const wireVersion = versions.get("wire");
-  if (wireVersion !== WIRE_15_PROTOCOL_VERSION) {
+  if (!STRUCTURED_WIRE_PROTOCOL_VERSIONS.has(wireVersion)) {
     const error = new Error(
-      `wire protocol mismatch: expected ${WIRE_15_PROTOCOL_VERSION}, received ${wireVersion}`,
+      `wire protocol mismatch: expected ${[...STRUCTURED_WIRE_PROTOCOL_VERSIONS].join(" or ")}, received ${wireVersion}`,
     );
     error.code = "PROTOCOL_MISMATCH";
     throw error;
@@ -309,7 +319,7 @@ function negotiateWire15VersionCheck(payload, { desktopPluginVersion, backendMod
       type: "VERSION_ACK",
       versions: [
         { component: "desktop_plugin", version: packageVersion },
-        { component: "wire", version: WIRE_15_PROTOCOL_VERSION },
+        { component: "wire", version: wireVersion },
       ],
       backendMode,
     },
@@ -380,7 +390,7 @@ function validateSyncRequestFrame(payload, protocolVersion) {
 
   switch (payload.type) {
     case "VERSION_CHECK":
-      if (protocolVersion === WIRE_15_PROTOCOL_VERSION) {
+      if (STRUCTURED_WIRE_PROTOCOL_VERSIONS.has(protocolVersion)) {
         requireExactKeys(
           payload,
           ["type", "versions"],
@@ -539,6 +549,7 @@ module.exports = {
   WIRE_14_PLUGIN_VERSION,
   WIRE_14_PROTOCOL_VERSION,
   WIRE_15_PROTOCOL_VERSION,
+  WIRE_16_PROTOCOL_VERSION,
   createPhaseAck,
   createVersionAck,
   isWire15VersionCheck,
