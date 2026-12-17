@@ -1,0 +1,46 @@
+{
+  "manifestVersion": "1.0.0",
+  "name": "FundIntel",
+  "displayName": "资金情报采集与查询",
+  "version": "0.3.1",
+  "description": "F02 v0.3.1：用户明确发起的三榜（S01抢筹/S02暗盘/S03龙虎榜）高清多图单次视觉采集、独立行情缓存、受控归档、档案查询与本地龙虎榜预检。视觉转录使用deepseek-flash。是否允许保存由受信宿主及当前客户端的本次明确授权共同决定；仅限独立研究档案，无冻结或交易权限。",
+  "author": "GhettoGameArtist / 赞妮",
+  "pluginType": "hybridservice",
+  "entryPoint": {
+    "script": "fundintel_service.cjs"
+  },
+  "communication": {
+    "protocol": "direct",
+    "timeout": 600000
+  },
+  "configSchema": {
+    "FUNDINTEL_MODE": {
+      "type": "string",
+      "description": "未配置默认禁用。read仅查询；preview仅采集预览；archive_s02仅保存暗盘榜；archive_all允许在单次明确授权及质量校验通过后保存S01/S02/S03三榜（已存在档案优先复用，绝不覆盖）。"
+    }
+  },
+  "capabilities": {
+    "invocationCommands": [
+      {
+        "commandIdentifier": "CollectDay",
+        "description": "command=CollectDay，day=YYYY-MM-DD，sources为可选JSON数组，仅限S01抢筹、S02暗盘、S03龙虎榜。单次客户端确认，每榜最多四幅原生分辨率PNG、一次视觉请求；已有档案优先复用。固定历史锚点优先，历史行情缺档可通过BaoStock批量获取，当日使用腾讯行情，按日独立缓存，2026-12-15隔离。S01无标题日期按当日唯一ID归档并显式标UNVERIFIED；S02/S03要求标题日期并标INDIRECT；S02多图帖子仅采集首图完整TOP20，可无损重切长图，经收盘行情数学核验。archive_all模式允许三榜首次保存且不覆盖；PARTIAL须看各信源state、published及readback；提交不确定时先查询，不重采。"
+      },
+      {
+        "commandIdentifier": "GetDay",
+        "description": "command=GetDay，day=YYYY-MM-DD，source可选S01/S02/S03。读取已发布档案及覆盖、版本、质量状态。未取得不等于资金为零。"
+      },
+      {
+        "commandIdentifier": "GetSecurity",
+        "description": "command=GetSecurity，code为六位证券代码字符串，from和to为YYYY-MM-DD，含首尾最多31天。只读取已归档记录，不主动采集或补齐。"
+      },
+      {
+        "commandIdentifier": "ListDays",
+        "description": "command=ListDays，limit可选1至90。按日期降序查看已有档案及各信源完整性，不启动网页或视觉请求。"
+      },
+      {
+        "commandIdentifier": "F01Preflight",
+        "description": "command=F01Preflight，day=YYYY-MM-DD，codes为六位证券代码字符串JSON数组。仅执行既有F01本地预检，禁止联网和任意参数透传。REVIEW不代表已核实。"
+      }
+    ]
+  }
+}
